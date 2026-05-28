@@ -94,7 +94,11 @@
       "Bash(dir \"\\\\\\\\wsl.localhost\\\\ubuntu\\\\home\\\\user\\\\wispr_dragon\")",
       "Bash(ls \"\\\\\\\\wsl.localhost\\\\ubuntu\\\\home\\\\user\\\\wispr_dragon\\\\wispr_dragon\")",
       "Bash(cat \"\\\\\\\\wsl.localhost\\\\ubuntu\\\\home\\\\user\\\\wispr_dragon\\\\setup.py\")",
-      "Bash(cat \"\\\\\\\\wsl.localhost\\\\ubuntu\\\\home\\\\user\\\\wispr_dragon\\\\pyproject.toml\")"
+      "Bash(cat \"\\\\\\\\wsl.localhost\\\\ubuntu\\\\home\\\\user\\\\wispr_dragon\\\\pyproject.toml\")",
+      "Bash(git:*)",
+      "Bash(ls:*)",
+      "Bash(gh auth:*)",
+      "Bash(gh pr:*)"
     ],
     "additionalDirectories": [
       "\\\\wsl.localhost\\Ubuntu\\home\\user\\.claude\\projects\\--wsl-localhost-Ubuntu-home-user-wispr-dragon\\memory",
