@@ -90,12 +90,14 @@ python -m wispr_dragon.client
 ```
 
 The client reads its settings from
-`%LOCALAPPDATA%\WisprDragon\config.json` (see §10). On first run, if no server
-URL / API key is set, a setup dialog asks for them.
+`%LOCALAPPDATA%\WisprDragon\config.json` (see §10); change them from the tray:
+right‑click → **Settings…** (§3). On first run, if no server URL / API key is
+set, the Settings window opens on its **Connection** tab.
 
-Only **one** client can run at a time — a second instance is refused on purpose
-(two clients would fight over the server's single connection, the hotkey, and
-the microphone).
+Only **one** client runs per computer — a second instance on the same machine is
+refused on purpose (two would fight over the hotkey and the microphone).
+**Several computers** can use the same server at once, up to the server's
+`max_connections` (§10).
 
 ### Confirm it's connected
 
@@ -111,17 +113,45 @@ first speak, `Client uses utterance framing — VAD will trim, not split`.
 
 | Mode | How it works | Set with |
 |---|---|---|
-| **PTT** (push‑to‑talk) | Records only while you **hold** the hotkey. | `"mode": "ptt"` (default) or `--mode ptt` |
-| **Toggle** | **Tap** once to start, tap again to stop. | `"mode": "toggle"` or `--mode toggle` |
+| **PTT** (push‑to‑talk) | Records only while you **hold** the hotkey. | Settings → Hotkey, `"mode": "ptt"` (default) or `--mode ptt` |
+| **Toggle** | **Tap** once to start, tap again to stop. | Settings → Hotkey, `"mode": "toggle"` or `--mode toggle` |
 
 The default hotkey is **Right‑Ctrl** (`ctrl_r`). One press‑to‑release (PTT) or
 one on/off cycle (toggle) is treated as **one utterance** and transcribed as a
 single block — so a sentence with natural pauses stays whole instead of being
 split into fragments.
 
-Change the hotkey with the `"hotkey"` key in the client config (any
-[pynput key name](https://pynput.readthedocs.io/) such as `ctrl_r`, `f9`, or a
-single character). Change PTT↔toggle at runtime from the tray menu.
+### The Settings window
+
+Right‑click the tray icon → **Settings…** to change everything without editing
+files. Changes apply when you click **Save** — no restart needed.
+
+| Tab | What's there |
+|---|---|
+| **Connection** | Server URL and API key, plus **Test connection** |
+| **Microphone** | Your microphones by name, each listed once |
+| **Hotkey** | The dictation key — pick from the list (Right‑Ctrl, Scroll Lock, Pause, Numpad +, F13–F24…) or click **Press a key…** and press it; PTT vs toggle; whether other software (VoiceAttack, Stream Deck…) may trigger the hotkey |
+| **Text output** | Paste vs type, and how long to wait before your clipboard is restored |
+
+If a new microphone or hotkey can't be used, Save says why and the client keeps
+the previous one. If your microphone is unplugged, the client says so and picks
+it up again when you plug it back in. A microphone that has never been seen
+since the client started may not be in the Settings list until the client
+restarts.
+
+On Windows, a hotkey that isn't a modifier (Numpad +, Scroll Lock, Pause, F13–F24…)
+is kept from reaching other apps — holding Numpad + won't type "+++". Modifier
+hotkeys (Right‑Ctrl) still work normally in shortcuts. Right‑Alt isn't in the
+list because tapping it alone opens many apps' menu bar; you can still choose
+it with **Press a key…**.
+
+Hotkey names, for hand‑edited configs: any
+[pynput key name](https://pynput.readthedocs.io/) (`ctrl_r`, `alt_r`, `f9`,
+`scroll_lock`…); `numpad_plus` / `numpad_minus` / `numpad_multiply` /
+`numpad_divide` for the numpad key only (Windows and macOS); or `<N>` for a raw
+key code — what **Press a key…** saves for keys without a name, e.g. `<97>` for
+Numpad 1. On Windows use the side‑specific names (`ctrl_r`, not `ctrl`). You can
+also flip PTT↔toggle from the tray menu.
 
 ### The tray icon
 
@@ -379,8 +409,9 @@ default, §3). Everything else is on the tray menu.
 | `--mode` | `ptt`, `toggle` | Override hotkey mode (else config, else `ptt`) |
 | `--no-tray` | | Run headless, without the tray icon |
 
-**Tip:** `--list-devices` shows the index for each mic; put that number in the
-client config's `"device"` field to force a specific microphone.
+**Tip:** `--list-devices` prints your microphones the way the Settings window
+lists them (stored by name), followed by every raw PortAudio device with its
+index and host API. The easy way to pick a mic is Settings → Microphone.
 
 ---
 
@@ -414,9 +445,18 @@ client config's `"device"` field to force a specific microphone.
 `max_hotwords` 100 · `save_audio_segments` false.
 **security:** `allow_python_scripts`, `allow_yaml_macros`, `allow_program_launch`
 (all true) · `dictation_only` false.
-**server:** `host` 0.0.0.0 · `port` 8765 · `api_key` "" · `max_connections` 1.
+**server:** `host` 0.0.0.0 · `port` 8765 · `api_key` "" · `max_connections` 8.
 (When `api_key` is empty the server accepts unauthenticated local connections and
 warns; set one with `--print-key` for anything beyond localhost.)
+
+`max_connections` (1–64) is how many clients may be connected at once — e.g.
+your laptop and desktop dictating to the same server. They share one GPU model,
+taking turns per utterance, and one vocabulary. A client beyond the limit is
+refused and keeps retrying quietly. Leave headroom: after a Wi‑Fi drop a
+device's old connection can hold its slot for up to ~40 s while it reconnects.
+A config file saved by an older version keeps the value it was saved with
+(often `1`) — the server logs a startup note when it's 1; edit it to allow more
+devices.
 
 ### Windows client — `%LOCALAPPDATA%\WisprDragon\config.json`
 
@@ -436,12 +476,16 @@ warns; set one with `--print-key` for anything beyond localhost.)
 |---|---|
 | `server_url` | WebSocket URL of the server (`ws://host:8765`) |
 | `api_key` | Must match the server's key (blank if the server has none) |
-| `device` | Mic index from `--list-devices`, or `null` for the system default |
+| `device` | Microphone **name** as shown in Settings / `--list-devices` (survives USB devices being plugged in and out), or `null` for the system default. A numeric index from older configs still works and is converted to the name the next time you Save |
 | `mode` | `ptt` or `toggle` |
-| `hotkey` | pynput key name (e.g. `ctrl_r`, `f9`) |
+| `hotkey` | Key name — see §3 (`ctrl_r`, `numpad_plus`, `<97>`…) |
 | `allow_injected_hotkey` | Optional, default `false`: software-generated presses of the hotkey (VoiceAttack, Stream Deck, AutoHotkey, foot-pedal software) are ignored so the client's own Ctrl+V can't toggle the mic. Set `true` if you trigger the hotkey from such a tool |
 | `inject_method` | `paste` (default) or `sendinput` |
 | `paste_settle_ms` | Optional, default `250` (max `2000`): how long after Ctrl+V your previous clipboard is restored. Raise it if a slow app (Word, Teams, VS Code) pastes your *old* clipboard instead of the dictation. Dictation is kept out of Win+V history and cloud clipboard sync |
+
+Everything here except `sample_rate` (which must match the server) can be
+changed from **Settings…**; editing the file by hand still works, and keys the
+window doesn't know about are kept when it saves.
 
 The client logs to `client.log` in the same folder (rotated at 1 MB), which is
 the place to look when the packaged client — which has no console — misbehaves.
@@ -461,12 +505,18 @@ back to splitting on pauses. Restart the server from current code; when the
 client connects you should see `Client uses utterance framing`.
 
 **Nothing types / it won't record**
-- Wrong microphone: run `python -m wispr_dragon.client --list-devices`, find your
-  mic's index, and set `"device"` to that number.
-- A second client is running: only one is allowed — the second is refused. Quit
-  the extra one.
+- Wrong microphone: tray → **Settings…** → **Microphone** and pick the right
+  one.
+- A second client is running on the same computer: only one is allowed per
+  machine — the second is refused. Quit the extra one.
 - Focus: text is injected into whatever window is focused. Click into your target
   app first.
+
+**"Server full" / "another client is connected"**
+The server already has `max_connections` clients connected (an older server
+allows only one). The client keeps retrying on its own and connects when a slot
+frees up. To allow more devices, raise `max_connections` in the server's
+`config.yaml` and restart the server.
 
 **No tray icon**
 You launched with `--no-tray`, or the icon is behind the taskbar's `^` chevron.
