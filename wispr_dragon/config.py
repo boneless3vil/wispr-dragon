@@ -132,13 +132,16 @@ class ServerConfig:
     api_key: str = ""
     tls_cert: str = ""
     tls_key: str = ""
-    max_connections: int = 1
+    # Concurrent client sessions (e.g. the user's several devices). An idle
+    # session costs nothing; a dropped Wi-Fi link can hold a slot for ~40 s
+    # while the same device reconnects, so leave headroom over the device count.
+    max_connections: int = 8
 
     def __post_init__(self):
         if self.port <= 0 or self.port > 65535:
             raise ValueError(f"port must be in [1,65535], got {self.port}")
-        if self.max_connections < 1:
-            raise ValueError(f"max_connections must be >= 1, got {self.max_connections}")
+        if not 1 <= self.max_connections <= 64:
+            raise ValueError(f"max_connections must be in [1,64], got {self.max_connections}")
 
 
 @dataclass

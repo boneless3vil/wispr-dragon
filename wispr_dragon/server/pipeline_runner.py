@@ -11,6 +11,11 @@ from wispr_dragon.engine import create_engine
 
 logger = logging.getLogger(__name__)
 
+# process()'s default: "the one stream this pipeline serves" — use self.vad.
+# Distinct from an explicit vad=None, so a server session can never fall back
+# onto the shared VAD by accident.
+_OWN_VAD = object()
+
 
 class PipelineRunner:
     """Encapsulates the speech processing pipeline for reusable execution.
@@ -87,15 +92,44 @@ class PipelineRunner:
             logger.exception("Failed to load pipeline")
             return False
 
-    def process(self, audio: np.ndarray) -> str:
+    def new_stream_vad(self):
+        """A private VAD for one continuously streamed (legacy) connection.
+
+        ``self.vad`` is shared by every connection and used only to trim whole
+        utterances (stateless across calls). A stream that the VAD segments
+        needs its own speech buffer and Silero RNN state, or concurrent streams
+        would interleave and reset each other. Engine thread only.
+
+        Returns:
+            A VoiceActivityDetector, or None when the pipeline runs without one.
+        """
+        if self.vad is None:
+            return None
+        return self.vad.clone()
+
+    def process(self, audio: np.ndarray, vad=_OWN_VAD) -> str:
         """Process audio chunk through VAD and transcription.
 
         Args:
             audio: numpy array of float32 audio samples
+            vad: the stream's own VAD from :meth:`new_stream_vad` (a server
+                session always passes it). Omitted: a single-stream caller
+                uses ``self.vad``. None: no VAD — only valid when the pipeline
+                has none either.
 
         Returns:
             Transcribed text string, or empty string if nothing detected
+
+        Raises:
+            ValueError: ``vad=None`` while the pipeline has a VAD — a stream
+                that lost its own VAD must not share the trim VAD.
         """
+        if vad is _OWN_VAD:
+            vad = self.vad
+        elif vad is None and self.vad is not None:
+            raise ValueError("process(vad=None) on a pipeline with a VAD: "
+                             "each stream needs its own (new_stream_vad)")
+
         if not self.engine:
             logger.error("Pipeline not loaded")
             return ""
@@ -109,8 +143,8 @@ class PipelineRunner:
         try:
             audio_data = audio
 
-            if self.vad is not None:
-                speech_segment = self.vad.process_chunk(audio)
+            if vad is not None:
+                speech_segment = vad.process_chunk(audio)
                 if speech_segment is None:
                     return ""
                 audio_data = speech_segment

@@ -109,7 +109,7 @@ class UserDictionary:
             }
 
         self._save()
-        logger.info("Added correction: '%s' -> '%s'", wrong, correct)
+        logger.debug("Added correction: '%s' -> '%s'", wrong, correct)  # user's words: DEBUG
 
     def remove_correction(self, wrong: str) -> bool:
         """Remove a correction entry."""

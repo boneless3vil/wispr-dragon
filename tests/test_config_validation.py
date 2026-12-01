@@ -6,7 +6,7 @@ import tempfile
 import pytest
 
 from wispr_dragon.config import (
-    AudioConfig, EngineConfig, CorrectionConfig, UIConfig, SecurityConfig, Config
+    AudioConfig, EngineConfig, CorrectionConfig, UIConfig, SecurityConfig, ServerConfig, Config
 )
 
 
@@ -258,6 +258,39 @@ class TestUIConfig:
         """Test UI config correction shortcut."""
         config = UIConfig(correction_shortcut="ctrl+shift+c")
         assert config.correction_shortcut == "ctrl+shift+c"
+
+
+class TestServerConfig:
+    """Tests for ServerConfig validation."""
+
+    def test_max_connections_default_serves_several_devices(self):
+        assert ServerConfig().max_connections == 8
+
+    def test_max_connections_bounds_are_valid(self):
+        assert ServerConfig(max_connections=1).max_connections == 1
+        assert ServerConfig(max_connections=64).max_connections == 64
+
+    def test_max_connections_zero_rejected(self):
+        with pytest.raises(ValueError):
+            ServerConfig(max_connections=0)
+
+    def test_max_connections_above_cap_rejected(self):
+        with pytest.raises(ValueError):
+            ServerConfig(max_connections=65)
+
+    def test_saved_max_connections_survives_reload(self, tmp_path):
+        """An install that pinned a value keeps it (save() writes every field)."""
+        path = tmp_path / "c.yaml"
+        config = Config()
+        config.server.max_connections = 2
+        config.save(path)
+        assert Config.load(path).server.max_connections == 2
+
+    def test_out_of_range_max_connections_in_file_rejected(self, tmp_path):
+        path = tmp_path / "c.yaml"
+        path.write_text("server:\n  max_connections: 0\n")
+        with pytest.raises(ValueError):
+            Config.load(path)
 
 
 class TestConfigIntegration:

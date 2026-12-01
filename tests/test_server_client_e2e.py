@@ -12,15 +12,39 @@ no pytest-asyncio / anyio plugin configuration is required.
 """
 
 import asyncio
+import logging
+import re
 import socket
+import threading
 
 import numpy as np
 
 from wispr_dragon.client.websocket_client import WebSocketClient
+from wispr_dragon.server.auth import SharedKeyAuthenticator
 from wispr_dragon.server.websocket_server import WebSocketServer
 
 
 # --- test doubles ----------------------------------------------------------
+
+class FakeVad:
+    """Stand-in for a VoiceActivityDetector; counts resets (a spy)."""
+
+    def __init__(self):
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+
+def _marker(audio):
+    """The constant int16 value a test client streamed, or "mixed".
+
+    Each multi-client test streams a different constant per client, so the
+    audio itself shows whose it was and whether two streams got mixed.
+    """
+    values = np.unique(np.rint(np.asarray(audio) * 32768).astype(np.int32))
+    return int(values[0]) if len(values) == 1 else "mixed"
+
 
 class FakePipeline:
     """Stub PipelineRunner — returns a canned transcript for any audio.
@@ -28,6 +52,8 @@ class FakePipeline:
     Counts the two entry points separately so tests can prove which
     segmentation path ran: ``process`` (per-VAD-segment, legacy) versus
     ``process_utterance`` (whole hotkey-delimited utterance, one pass).
+    ``calls`` records every engine call in order as
+    ``(kind, marker, samples, vad)``.
     """
 
     def __init__(self, transcript="hello world"):
@@ -35,24 +61,35 @@ class FakePipeline:
         self.process_calls = 0
         self.utterance_calls = 0
         self.utterance_samples = []
+        self.calls = []
+        self.vad = FakeVad()  # the shared, trim-only VAD — no session may reset it
+        self.stream_vads = []
 
-    def process(self, audio):
+    def new_stream_vad(self):
+        vad = FakeVad()
+        self.stream_vads.append(vad)
+        return vad
+
+    def process(self, audio, vad=None):
         self.process_calls += 1
+        self.calls.append(("process", _marker(audio), len(audio), vad))
         return self.transcript
 
     def process_utterance(self, audio, trim=True):
         self.utterance_calls += 1
         self.utterance_samples.append(len(audio))
+        self.calls.append(("utterance", _marker(audio), len(audio), None))
         return self.transcript
 
 
 class _ServerCfg:
-    def __init__(self, host, port, api_key):
+    def __init__(self, host, port, api_key, max_connections=8):
         self.host = host
         self.port = port
         self.api_key = api_key
         self.tls_cert = ""
         self.tls_key = ""
+        self.max_connections = max_connections
 
 
 class _AudioCfg:
@@ -72,8 +109,8 @@ class _CorrectionCfg:
 class FakeConfig:
     """Minimal stand-in for Config — the sections WebSocketServer reads."""
 
-    def __init__(self, port, api_key="", max_utterance_seconds=25):
-        self.server = _ServerCfg("127.0.0.1", port, api_key)
+    def __init__(self, port, api_key="", max_utterance_seconds=25, max_connections=8):
+        self.server = _ServerCfg("127.0.0.1", port, api_key, max_connections)
         self.audio = _AudioCfg(max_utterance_seconds)
         self.engine = _EngineCfg()
         self.correction = _CorrectionCfg()
@@ -94,9 +131,9 @@ def _free_port():
     return port
 
 
-async def _start_server(config, pipeline):
+async def _start_server(config, pipeline, **kwargs):
     """Start a WebSocketServer as a background task; return (server, task)."""
-    server = WebSocketServer(config, pipeline)
+    server = WebSocketServer(config, pipeline, **kwargs)
     task = asyncio.create_task(server.start())
     await asyncio.sleep(0.3)  # let the listener bind
     return server, task
@@ -567,3 +604,625 @@ def test_tls_requires_both_cert_and_key():
     cfg.server.tls_cert = "cert.pem"
     with pytest.raises(ValueError):
         WebSocketServer(cfg, FakePipeline())._ssl_context()
+
+
+# --- multi-client sessions -----------------------------------------------------
+#
+# Raw-socket clients that each stream a constant PCM value, so the pipeline's
+# call log shows whose audio every engine call carried and whether any mixed.
+# Ordering is forced with events (a gated engine, ping/pong barriers), not
+# sleeps, so these stay deterministic on a loaded machine.
+
+A, B, C = 1000, 2000, 3000
+_NAMES = {A: "A", B: "B", C: "C"}
+
+
+def _frame(value, samples=480):
+    return np.full(samples, value, dtype=np.int16).tobytes()
+
+
+class _EchoPipeline(FakePipeline):
+    """The transcript names whose audio it was: "A", "B", "C" or "mixed"."""
+
+    def process(self, audio, vad=None):
+        super().process(audio, vad)
+        return _NAMES.get(_marker(audio), "mixed")
+
+    def process_utterance(self, audio, trim=True):
+        super().process_utterance(audio, trim)
+        return _NAMES.get(_marker(audio), "mixed")
+
+
+class _GatedPipeline(_EchoPipeline):
+    """The first utterance holds the engine thread until the test releases it."""
+
+    def __init__(self):
+        super().__init__()
+        self.engine_held = threading.Event()
+        self.release = threading.Event()
+
+    def process_utterance(self, audio, trim=True):
+        if not self.engine_held.is_set():
+            self.engine_held.set()
+            self.release.wait(10)  # bounded: a failing test can't hang the run
+        return super().process_utterance(audio, trim)
+
+
+async def _send_json(ws, **msg):
+    import json
+    await ws.send(json.dumps(msg))
+
+
+async def _recv_json(ws, timeout=5):
+    import json
+    return json.loads(await asyncio.wait_for(ws.recv(), timeout))
+
+
+async def _connect(port, **kwargs):
+    """Open a raw session and consume its `ready`."""
+    import websockets
+    ws = await websockets.connect(f"ws://127.0.0.1:{port}", **kwargs)
+    msg = await _recv_json(ws)
+    assert msg["type"] == "ready", msg
+    return ws
+
+
+async def _refusal(port, **kwargs):
+    """Try to open a session; return the (code, reason) it was refused with."""
+    import websockets
+    async with websockets.connect(f"ws://127.0.0.1:{port}", **kwargs) as ws:
+        try:
+            msg = await _recv_json(ws)
+        except websockets.exceptions.ConnectionClosed as e:
+            return e.code, e.reason
+    return "admitted", msg["type"]
+
+
+async def _send_utterance(ws, uid, value, frames, end=True):
+    await _send_json(ws, type="utterance_start", id=uid)
+    for _ in range(frames):
+        await ws.send(_frame(value))
+    if end:
+        await _send_json(ws, type="utterance_end", id=uid)
+
+
+async def _barrier(ws):
+    """Ping and wait for the pong: everything sent before it reached the server."""
+    await _send_json(ws, type="ping", ts="barrier")
+    while (await _recv_json(ws))["type"] != "pong":
+        pass
+
+
+async def _next_transcripts(ws, n, timeout=5):
+    got = []
+    while len(got) < n:
+        msg = await _recv_json(ws, timeout)
+        if msg["type"] == "transcript":
+            got.append(msg)
+    return got
+
+
+async def _close_all(*sockets):
+    for ws in sockets:
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+
+async def _start_spied_server(config, pipeline):
+    """Like _start_server, but records every job submitted to the engine."""
+    server = WebSocketServer(config, pipeline)
+    submitted = []
+    real_submit = server._executor.submit
+
+    def spy(fn, *args, **kwargs):
+        submitted.append(fn)
+        return real_submit(fn, *args, **kwargs)
+
+    server._executor.submit = spy
+    task = asyncio.create_task(server.start())
+    await asyncio.sleep(0.3)
+    return server, task, submitted
+
+
+def test_two_clients_routed_no_cross_talk():
+    """Interleaved utterances from two clients: each gets only its own
+    transcripts, and every engine call carries one client's audio, whole."""
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _EchoPipeline()
+        _, task = await _start_server(FakeConfig(port), pipeline)
+        a = b = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            await _send_json(a, type="utterance_start", id="a1")
+            await _send_json(b, type="utterance_start", id="b1")
+            for i in range(12):
+                await a.send(_frame(A))
+                if i < 8:
+                    await b.send(_frame(B))
+            await _send_json(b, type="utterance_end", id="b1")
+            await _send_json(b, type="utterance_start", id="b2")
+            await _send_json(a, type="utterance_end", id="a1")
+            await _send_json(a, type="utterance_start", id="a2")
+            for i in range(5):
+                await b.send(_frame(B))
+                if i < 3:
+                    await a.send(_frame(A))
+            await _send_json(a, type="utterance_end", id="a2")
+            await _send_json(b, type="utterance_end", id="b2")
+            got_a = await _next_transcripts(a, 2)
+            got_b = await _next_transcripts(b, 2)
+        finally:
+            await _close_all(a, b)
+            await _stop_server(task)
+        return got_a, got_b, pipeline.calls
+
+    got_a, got_b, calls = asyncio.run(scenario())
+    assert [(m["id"], m["text"]) for m in got_a] == [("a1", "A"), ("a2", "A")]
+    assert [(m["id"], m["text"]) for m in got_b] == [("b1", "B"), ("b2", "B")]
+    assert sorted((marker, n) for _, marker, n, _ in calls) == sorted(
+        [(A, 12 * 480), (A, 3 * 480), (B, 8 * 480), (B, 5 * 480)]
+    )
+
+
+def test_cap_refuses_4000_server_full():
+    """At the cap a new session is refused with 4000 / server_full; the open
+    sessions keep dictating, and a waiting client gets the slot once it frees."""
+
+    async def scenario():
+        port = _free_port()
+        _, task = await _start_server(FakeConfig(port, max_connections=2), _EchoPipeline())
+        a = b = shutdown = None
+        statuses = []
+        try:
+            a, b = await _connect(port), await _connect(port)
+            refused = await _refusal(port)
+            await _send_utterance(a, "a1", A, 4)
+            await _send_utterance(b, "b1", B, 4)
+            texts = [(await _next_transcripts(ws, 1))[0]["text"] for ws in (a, b)]
+
+            client = WebSocketClient(
+                f"ws://127.0.0.1:{port}", api_key="", on_status=statuses.append
+            )
+            _, _, shutdown = await _drive_client_manual(client)
+            saw_busy = await _wait_for(lambda: "busy" in statuses, timeout=5)
+            await a.close()
+            # Busy backoff is capped at 8 s, so the slot is retaken within ~10 s.
+            got_in = await _wait_for(lambda: "ready" in statuses, timeout=15)
+        finally:
+            if shutdown is not None:
+                await shutdown()
+            await _close_all(a, b)
+            await _stop_server(task)
+        return refused, texts, saw_busy, got_in
+
+    refused, texts, saw_busy, got_in = asyncio.run(scenario())
+    assert refused == (4000, "server_full")
+    assert texts == ["A", "B"]
+    assert saw_busy, "a client refused for capacity should report busy"
+    assert got_in, "the waiting client should get the freed slot"
+
+
+def test_cap_one_refuses_second_client_like_the_single_slot_server():
+    """max_connections: 1 behaves as before, apart from the close reason."""
+
+    async def scenario():
+        port = _free_port()
+        server, task = await _start_server(
+            FakeConfig(port, max_connections=1), _EchoPipeline()
+        )
+        a = b = None
+        try:
+            a = await _connect(port)
+            refused = await _refusal(port)
+            await _send_utterance(a, "a1", A, 4)
+            text = (await _next_transcripts(a, 1))[0]["text"]
+            await a.close()
+            assert await _wait_for(lambda: len(server.registry) == 0)
+            b = await _connect(port)  # the freed slot is usable again
+        finally:
+            await _close_all(a, b)
+            await _stop_server(task)
+        return refused, text
+
+    assert asyncio.run(scenario()) == ((4000, "server_full"), "A")
+
+
+def test_full_server_old_client_backs_off():
+    """A client refused for capacity reacts exactly as to the old 4000: status
+    busy, capped backoff (no reconnect storm), and it keeps retrying."""
+
+    class _CountingAuth(SharedKeyAuthenticator):
+        def __init__(self):
+            super().__init__("")
+            self.attempts = 0
+
+        async def authenticate(self, websocket):
+            self.attempts += 1
+            return await super().authenticate(websocket)
+
+    async def scenario():
+        port = _free_port()
+        auth = _CountingAuth()
+        _, task = await _start_server(
+            FakeConfig(port, max_connections=1), FakePipeline(), authenticator=auth
+        )
+        holder = shutdown = None
+        statuses = []
+        try:
+            holder = await _connect(port)
+            client = WebSocketClient(
+                f"ws://127.0.0.1:{port}", api_key="", on_status=statuses.append
+            )
+            _, _, shutdown = await _drive_client_manual(client)
+            await asyncio.sleep(10)
+            running = client._running
+        finally:
+            if shutdown is not None:
+                await shutdown()
+            await _close_all(holder)
+            await _stop_server(task)
+        return auth.attempts - 1, statuses, running  # minus the holder
+
+    attempts, statuses, running = asyncio.run(scenario())
+    # Backoff 2, 4, 8 s => attempts at ~0, 2, 6 s (and 14 s).
+    assert 1 <= attempts <= 4, f"{attempts} attempts in 10 s — reconnect storm?"
+    assert "busy" in statuses
+    assert "ready" not in statuses
+    assert running, "a full server is transient — the client must keep retrying"
+
+
+def test_legacy_sessions_get_independent_vads():
+    """Two legacy (VAD-segmented) clients get one VAD each; an utterance-mode
+    client gets none."""
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _EchoPipeline()
+        _, task = await _start_server(FakeConfig(port), pipeline)
+        a = b = c = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            for _ in range(5):
+                await a.send(_frame(A))
+                await b.send(_frame(B))
+            got = [await _next_transcripts(ws, 5) for ws in (a, b)]
+            c = await _connect(port)
+            await _send_utterance(c, "c1", C, 4)
+            got.append(await _next_transcripts(c, 1))
+        finally:
+            await _close_all(a, b, c)
+            await _stop_server(task)
+        return got, pipeline
+
+    got, pipeline = asyncio.run(scenario())
+    assert [{m["text"] for m in msgs} for msgs in got] == [{"A"}, {"B"}, {"C"}]
+    assert len(pipeline.stream_vads) == 2, "one VAD per legacy session, none in utterance mode"
+    used = {}
+    for kind, marker, _, vad in pipeline.calls:
+        if kind == "process":
+            used.setdefault(marker, set()).add(id(vad))
+    assert set(used) == {A, B}
+    assert all(len(ids) == 1 for ids in used.values()), "a session keeps its own VAD"
+    assert used[A] != used[B]
+    assert used[A] | used[B] == {id(v) for v in pipeline.stream_vads}
+
+
+def test_legacy_and_utterance_coexist():
+    """A legacy client and an utterance-mode client side by side: A only ever
+    hits process(), B only process_utterance()."""
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _EchoPipeline()
+        _, task = await _start_server(FakeConfig(port), pipeline)
+        a = b = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            await _send_json(b, type="utterance_start", id="b1")
+            for _ in range(10):
+                await a.send(_frame(A))
+                await b.send(_frame(B))
+            await _send_json(b, type="utterance_end", id="b1")
+            got_a = await _next_transcripts(a, 10)
+            got_b = await _next_transcripts(b, 1)
+        finally:
+            await _close_all(a, b)
+            await _stop_server(task)
+        return got_a, got_b, pipeline.calls
+
+    got_a, got_b, calls = asyncio.run(scenario())
+    assert [m["text"] for m in got_a] == ["A"] * 10
+    assert [(m["id"], m["text"], m["utterance"]) for m in got_b] == [("b1", "B", True)]
+    assert {(kind, marker) for kind, marker, _, _ in calls} == {("process", A), ("utterance", B)}
+    assert [n for kind, _, n, _ in calls if kind == "utterance"] == [10 * 480]
+
+
+def test_disconnect_mid_utterance_is_isolated():
+    """A drops mid-utterance: its audio is never transcribed, B's utterance
+    completes whole, and no other session's VAD (nor the shared one) is reset."""
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _EchoPipeline()
+        server, task = await _start_server(FakeConfig(port), pipeline)
+        a = b = legacy = None
+        try:
+            legacy = await _connect(port)  # a legacy session, so a stream VAD exists
+            await legacy.send(_frame(C))
+            await _next_transcripts(legacy, 1)
+
+            a, b = await _connect(port), await _connect(port)
+            await _send_utterance(a, "a1", A, 10, end=False)
+            await _send_utterance(b, "b1", B, 6, end=False)
+            await _barrier(a)
+            await _barrier(b)
+            a.transport.abort()  # a dropped link: no close handshake
+            a = None
+            assert await _wait_for(lambda: len(server.registry) == 2)
+
+            for _ in range(4):
+                await b.send(_frame(B))
+            await _send_json(b, type="utterance_end", id="b1")
+            got_b = await _next_transcripts(b, 1)
+            await legacy.send(_frame(C))
+            await _next_transcripts(legacy, 1)  # the legacy session still works
+        finally:
+            await _close_all(a, b, legacy)
+            await _stop_server(task)
+        return got_b, pipeline
+
+    got_b, pipeline = asyncio.run(scenario())
+    assert [(m["id"], m["text"]) for m in got_b] == [("b1", "B")]
+    assert [(m, n) for kind, m, n, _ in pipeline.calls if kind == "utterance"] == [(B, 10 * 480)]
+    assert A not in {marker for _, marker, _, _ in pipeline.calls}, "A's audio was transcribed"
+    assert pipeline.vad.resets == 0, "a disconnect must not reset the shared VAD"
+    assert [v.resets for v in pipeline.stream_vads] == [0], "another session's VAD was reset"
+
+
+def test_pause_and_valve_are_per_session():
+    """A pauses, then holds the hotkey past the max-length valve; B's
+    utterances are unaffected by either."""
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _EchoPipeline()
+        # 1 s cap => 16000 samples => the valve fires on A's 34th frame.
+        _, task = await _start_server(FakeConfig(port, max_utterance_seconds=1), pipeline)
+        a = b = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            await _send_json(a, type="pause")
+            await _send_utterance(a, "a1", A, 10)  # paused: consumed, not transcribed
+            await _send_utterance(b, "b1", B, 10)
+            got_b = await _next_transcripts(b, 1)
+
+            await _send_json(a, type="resume")
+            await _send_utterance(a, "a2", A, 40, end=False)  # held past the valve
+            await _send_utterance(b, "b2", B, 20)  # 9600 samples: under the cap
+            got_a = await _next_transcripts(a, 1)
+            got_b += await _next_transcripts(b, 1)
+        finally:
+            await _close_all(a, b)
+            await _stop_server(task)
+        return got_a, got_b, pipeline.calls
+
+    got_a, got_b, calls = asyncio.run(scenario())
+    assert [(m["id"], m["continued"]) for m in got_a] == [("a2", True)]
+    assert [(m["id"], m["text"], m["continued"]) for m in got_b] == [
+        ("b1", "B", False), ("b2", "B", False),
+    ]
+    assert [n for _, m, n, _ in calls if m == B] == [10 * 480, 20 * 480]
+    assert [n for _, m, n, _ in calls if m == A] == [34 * 480], "paused audio was transcribed"
+
+
+def test_engine_interleaves_sessions():
+    """A queues three utterances; B's arrives while A1 runs => A1, B1, A2, A3.
+
+    Each session keeps at most one job queued, so the FIFO engine thread
+    serves sessions round-robin. Event-gated: A1 holds the engine until B1
+    has been submitted behind it (A2 can't be — A awaits A1 first).
+    """
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _GatedPipeline()
+        _, task, submitted = await _start_spied_server(FakeConfig(port), pipeline)
+        a = b = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            for uid, frames in (("a1", 4), ("a2", 5), ("a3", 6)):
+                await _send_utterance(a, uid, A, frames)
+            assert await _wait_for(pipeline.engine_held.is_set)
+            await _send_utterance(b, "b1", B, 3)
+            queued_behind = await _wait_for(lambda: len(submitted) >= 2)
+            in_flight = len(submitted)
+            pipeline.release.set()
+            got_a = await _next_transcripts(a, 3)
+            got_b = await _next_transcripts(b, 1)
+        finally:
+            pipeline.release.set()
+            await _close_all(a, b)
+            await _stop_server(task)
+        return queued_behind, in_flight, got_a, got_b, pipeline.calls
+
+    queued_behind, in_flight, got_a, got_b, calls = asyncio.run(scenario())
+    assert queued_behind and in_flight == 2, "only A1 and B1 should be on the engine"
+    assert [(m, n) for _, m, n, _ in calls] == [
+        (A, 4 * 480), (B, 3 * 480), (A, 5 * 480), (A, 6 * 480),
+    ]
+    assert [m["id"] for m in got_a] == ["a1", "a2", "a3"]
+    assert [m["id"] for m in got_b] == ["b1"]
+
+
+def test_ping_not_blocked_by_other_sessions(tmp_path):
+    """While A's utterance holds the engine, B's learn_correction waits its
+    turn but B's ping is answered at once; the correction lands after."""
+    from wispr_dragon.correction.dictionary import UserDictionary
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _GatedPipeline()
+        pipeline.dictionary = UserDictionary(path=tmp_path / "d.json")
+        _, task = await _start_server(FakeConfig(port), pipeline)
+        a = b = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            await _send_utterance(a, "a1", A, 4)
+            assert await _wait_for(pipeline.engine_held.is_set)
+            await _send_json(b, type="learn_correction", wrong="teh", correct="the")
+            await _send_json(b, type="ping", ts=42)
+            # The engine stays held until this arrives: a ping stuck behind the
+            # engine would time out here instead.
+            first = await _recv_json(b)
+            pipeline.release.set()
+            second = await _recv_json(b)
+            await _next_transcripts(a, 1)
+        finally:
+            pipeline.release.set()
+            await _close_all(a, b)
+            await _stop_server(task)
+        return first, second, pipeline.dictionary
+
+    first, second, dictionary = asyncio.run(scenario())
+    assert first == {"type": "pong", "ts": 42}
+    assert second == {"type": "correction_learned", "wrong": "teh", "correct": "the"}
+    assert "teh" in dictionary.corrections
+
+
+def _correction_survives_disconnect(tmp_path, *, behind_own_utterance):
+    """B sends a correction while A's utterance holds the engine, then leaves
+    before the engine frees up. Returns (saved, B's audio transcribed?)."""
+    from wispr_dragon.correction.dictionary import UserDictionary
+
+    async def scenario():
+        port = _free_port()
+        pipeline = _GatedPipeline()
+        pipeline.dictionary = UserDictionary(path=tmp_path / "d.json")
+        server, task, submitted = await _start_spied_server(FakeConfig(port), pipeline)
+        a = b = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            await _send_utterance(a, "a1", A, 4)
+            assert await _wait_for(pipeline.engine_held.is_set)
+            if behind_own_utterance:
+                # B's transcription queues behind A1, and B's correction waits
+                # in B's own event queue behind that transcription.
+                await _send_utterance(b, "b1", B, 4)
+                assert await _wait_for(lambda: len(submitted) == 2)
+                await _send_json(b, type="learn_correction", wrong="teh", correct="the")
+                await _barrier(b)
+            else:
+                # The save itself is already on the engine queue, behind A1.
+                await _send_json(b, type="learn_correction", wrong="teh", correct="the")
+                assert await _wait_for(lambda: len(submitted) == 2)
+            await b.close()  # the lid closes
+            assert await _wait_for(lambda: len(server.registry) == 1)
+            pipeline.release.set()
+            saved = await _wait_for(lambda: "teh" in pipeline.dictionary.corrections)
+            await _next_transcripts(a, 1)
+        finally:
+            pipeline.release.set()
+            await _close_all(a, b)
+            await _stop_server(task)
+        return saved, B in {marker for _, marker, _, _ in pipeline.calls}
+
+    return asyncio.run(scenario())
+
+
+def test_correction_on_the_engine_queue_survives_disconnect(tmp_path):
+    saved, _ = _correction_survives_disconnect(tmp_path, behind_own_utterance=False)
+    assert saved, "a correction queued on the engine was lost when its session closed"
+
+
+def test_correction_still_in_the_session_queue_survives_disconnect(tmp_path):
+    saved, b_transcribed = _correction_survives_disconnect(tmp_path, behind_own_utterance=True)
+    assert saved, "a correction waiting in the session's queue was lost on disconnect"
+    assert not b_transcribed, "the closed session's utterance should not be transcribed"
+
+
+def test_pipeline_error_closes_only_that_session():
+    """An engine failure in one session closes it (1011); the other carries on."""
+
+    class _FailsForA(_EchoPipeline):
+        def process_utterance(self, audio, trim=True):
+            if _marker(audio) == A:
+                raise RuntimeError("engine exploded")
+            return super().process_utterance(audio, trim)
+
+    async def scenario():
+        import websockets
+
+        port = _free_port()
+        _, task = await _start_server(FakeConfig(port), _FailsForA())
+        a = b = None
+        try:
+            a, b = await _connect(port), await _connect(port)
+            await _send_utterance(a, "a1", A, 4)
+            error = closed = None
+            try:
+                while True:
+                    msg = await _recv_json(a)
+                    if msg["type"] == "error":
+                        error = msg["code"]
+            except websockets.exceptions.ConnectionClosed as e:
+                closed = e.code
+            await _send_utterance(b, "b1", B, 4)
+            got_b = await _next_transcripts(b, 1)
+        finally:
+            await _close_all(a, b)
+            await _stop_server(task)
+        return error, closed, got_b
+
+    error, closed, got_b = asyncio.run(scenario())
+    assert (error, closed) == ("pipeline_error", 1011)
+    assert [m["text"] for m in got_b] == ["B"]
+
+
+def test_session_logs_carry_sid(caplog, tmp_path):
+    """Every per-session line is prefixed [sid peer]; open/close lines carry
+    occupancy; dictated text and corrections never reach INFO."""
+    from wispr_dragon.correction.dictionary import UserDictionary
+
+    caplog.set_level(logging.DEBUG, logger="wispr_dragon")
+    pipeline = FakePipeline("secret words")
+    pipeline.dictionary = UserDictionary(path=tmp_path / "d.json")
+
+    async def scenario():
+        port = _free_port()
+        server, task = await _start_server(FakeConfig(port), pipeline)
+        try:
+            ws = await _connect(port)
+            await _send_utterance(ws, "u1", A, 4)
+            await _next_transcripts(ws, 1)
+            await _send_json(ws, type="learn_correction", wrong="zorblax", correct="Quuxberg")
+            while (await _recv_json(ws))["type"] != "correction_learned":
+                pass
+            await ws.close()
+            assert await _wait_for(lambda: len(server.registry) == 0)
+        finally:
+            await _stop_server(task)
+
+    asyncio.run(scenario())
+    tagged = [r for r in caplog.records if hasattr(r, "sid")]
+    opened = [r.getMessage() for r in tagged if "Session opened" in r.getMessage()]
+    closed = [r.getMessage() for r in tagged if "Session closed" in r.getMessage()]
+    assert len(opened) == 1 and len(closed) == 1
+    match = re.fullmatch(r"\[(s\d+) 127\.0\.0\.1:\d+\] Session opened \(1/8\)", opened[0])
+    assert match, opened[0]
+    sid = match.group(1)
+    assert all(r.sid == sid and r.getMessage().startswith(f"[{sid} ") for r in tagged)
+    assert re.search(
+        r"Session closed after [\d.]+ s \(mode=utterance, transcripts=1, code=1000\) \(0/8\)$",
+        closed[0],
+    ), closed[0]
+    for words in ("secret words", "zorblax", "Quuxberg"):
+        assert not any(
+            words in r.getMessage() for r in caplog.records if r.levelno >= logging.INFO
+        ), f"{words!r} logged above DEBUG: the user's words must stay DEBUG-only"
+        assert any(words in r.getMessage() for r in caplog.records), \
+            f"{words!r} should still be logged at DEBUG (or this check is vacuous)"

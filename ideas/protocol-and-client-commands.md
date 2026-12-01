@@ -89,7 +89,8 @@ formatting control; pinned TLS; old↔new compatibility in every direction at
 every phase.
 
 **Non-goals:** streaming partials and voiceprint (messages reserved only);
-moving off the websockets legacy API; multi-client; building the floating box.
+moving off the websockets legacy API; building the floating box. (Multi-client
+was a non-goal here; it is now designed in `multi-client-sessions.md`.)
 
 ## 2. Protocol module: `wispr_dragon/protocol.py`
 
@@ -106,7 +107,9 @@ no third-party module.
 - Limits (moved from the server): `MAX_MESSAGE_BYTES = 256 KiB`,
   `MAX_CORRECTION_CHARS = 200`; new `MAX_ID_CHARS = 64`, `MAX_ALTERNATIVES = 9`,
   `MAX_VOCAB_ITEMS = 5000`.
-- Close codes: `CLOSE_INTERNAL = 1011`, `CLOSE_ALREADY_CONNECTED = 4000`,
+- Close codes: `CLOSE_INTERNAL = 1011`, `CLOSE_ALREADY_CONNECTED = 4000` (reason
+  `server_full` when at `max_connections`; older servers sent `already_connected`
+  — clients branch on the code, use the reason only for wording),
   `CLOSE_UNAUTHORIZED = 4001`, new `CLOSE_INCOMPATIBLE = 4002` with reason
   `protocol_major` | `audio_format` | `bad_hello`.
 - Features: `utterance` (existing); `hello`, `utterance_mode`, `raw`,
@@ -161,7 +164,8 @@ points `parse_client(raw)` / `parse_server(raw)` return a message or
 | C→S | `pause` / `resume` | — | — | baseline |
 | C↔S | `ping` / `pong` | ts? | — | baseline |
 | C→S | `learn_correction` | wrong, correct, always? | — | baseline |
-| S→C | `correction_learned` | wrong, correct | — | baseline |
+| S→C | `correction_learned` | wrong, correct | — | baseline (since multi-client: sent in wire order, after the session's earlier utterances finish) |
+| S→C | `server_status` | state (`reloading`\|`ready`\|`reload_failed`), detail? | `server_status` | reserved (settings reload, see `multi-client-sessions.md` §6) |
 | S→C | `error` | code, message | — | baseline |
 | C→S | `vocab_list` | req | `vocab_sync` | P8 |
 | S→C | `vocab` | req, custom_words[], corrections[{wrong,correct,frequency}], phrases{} | `vocab_sync` | P8 |
@@ -355,7 +359,7 @@ resolves non-booleans to the restrictive value).
 | Attacker | Today | After |
 |---|---|---|
 | LAN sniffer on `ws://` | Reads dictation and the API key | Nothing (TLS) |
-| Holder of a sniffed key | Takes the 4000 slot (DoS); poisons the dictionary | Same until TLS; poisoning can't forge commands (matched on `raw`); control characters rejected |
+| Holder of a sniffed key | Takes up to `max_connections` slots (DoS); poisons the dictionary | Same until TLS; poisoning can't forge commands (matched on `raw`); control characters rejected |
 | MITM / compromised server | Arbitrary text incl. `\n` into the focused app | Can also *speak* command phrases → built-in keystrokes and the user's own macros; can never supply chords, programs, scripts or args. T2 needs a trusted transport, which keeps a MITM out |
 
 **The executor is the security boundary.**

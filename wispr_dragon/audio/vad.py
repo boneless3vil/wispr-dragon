@@ -1,5 +1,6 @@
 """Voice Activity Detection wrapper using Silero VAD."""
 
+import copy
 import logging
 from typing import Optional
 
@@ -51,6 +52,52 @@ class VoiceActivityDetector:
         self._model = model
         self._get_speech_timestamps = utils[0]
         logger.info("Silero VAD model loaded")
+
+    def clone(self) -> "VoiceActivityDetector":
+        """An independent detector with the same settings and model weights.
+
+        Each continuously streamed connection needs its own speech buffer and
+        its own Silero RNN state. Deep-copying the loaded TorchScript model
+        takes a few ms (~2 MB) and avoids a second ``torch.hub.load``; if a
+        torch build can't copy it, load another instance from the local hub
+        cache (never the network: this runs on the server's engine thread).
+        The clone starts reset.
+        """
+        if self._model is None:
+            raise RuntimeError("VAD model not loaded. Call load() first.")
+        twin = copy.copy(self)
+        # copy.copy shares the containers: give the twin its own before reset()
+        # clears them, so the source's buffer is never touched.
+        twin._speech_buffer = []
+        try:
+            twin._model = copy.deepcopy(self._model)
+        except Exception as e:
+            logger.warning("Could not copy the Silero VAD model (%s) — loading another", e)
+            twin._model = None
+            twin._load_from_hub_cache()
+        twin.reset()
+        return twin
+
+    def _load_from_hub_cache(self) -> None:
+        """Load the model from the local torch hub cache only — no network.
+
+        ``load()`` without a pinned ref first asks github.com which branch is
+        the default (a urlopen with no timeout); fine once at startup, not on
+        a thread every session waits on.
+        """
+        import os
+
+        import torch
+
+        hub = torch.hub.get_dir()
+        for ref in ("master", "main"):
+            repo = os.path.join(hub, f"snakers4_silero-vad_{ref}")
+            if os.path.isfile(os.path.join(repo, "hubconf.py")):
+                model, utils = torch.hub.load(repo, "silero_vad", source="local")
+                self._model = model
+                self._get_speech_timestamps = utils[0]
+                return
+        raise RuntimeError(f"Silero VAD is not in the local torch hub cache ({hub})")
 
     def process_chunk(self, audio: np.ndarray) -> Optional[np.ndarray]:
         """Process an audio chunk and return a complete speech segment if ready.
