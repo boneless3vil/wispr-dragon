@@ -85,21 +85,47 @@ class FakeWS:
 
 
 class FakeCapture:
-    """Audio capture whose start() fails ``failures`` times, then runs."""
+    """Audio capture whose start() fails ``failures`` times, then runs.
 
-    def __init__(self, failures=0):
+    Devices named in ``bad_devices`` fail to open; ``index_of`` maps a device
+    setting to the index it "resolves" to (default: the setting itself).
+    """
+
+    def __init__(self, failures=0, device=None, bad_devices=(), unusable=(), index_of=None):
         self.failures = failures
         self.starts = 0
         self.error = None
         self._running = False
         self.paused = True
+        self.device = device
+        self.bad_devices = set(bad_devices)
+        self.unusable = set(unusable)
+        self.index_of = index_of or {}
+        self.opened = False
+        self.opened_index = None
+        self.opened_devices = []
+        self._restart = False
+
+    @property
+    def running(self):
+        return self._running
+
+    def _index(self, device):
+        return self.index_of.get(device, device)
 
     async def start(self, queue):
         self.starts += 1
+        self._restart = False
+        self.opened, self.opened_index = False, None
         if self.starts <= self.failures:
             self.error = "device unplugged"
             return
+        if self.device in self.bad_devices:
+            self.error = f"cannot open {self.device}"
+            return
         self.error = None
+        self.opened, self.opened_index = True, self._index(self.device)
+        self.opened_devices.append(self.device)
         self._running = True
         while self._running:
             await asyncio.sleep(0.01)
@@ -109,6 +135,23 @@ class FakeCapture:
 
     def set_paused(self, paused):
         self.paused = paused
+
+    def check_device(self, device):
+        if device in self.unusable:
+            raise RuntimeError("Invalid sample rate")
+        return self._index(device)
+
+    def switch_device(self, device):
+        self.device = device
+        if not self._running:
+            return False
+        self._restart = True
+        self._running = False
+        return True
+
+    def take_restart(self):
+        requested, self._restart = self._restart, False
+        return requested
 
 
 @pytest.fixture

@@ -15,11 +15,24 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
+from wispr_dragon.client import audio_devices
 from wispr_dragon.client.audio_capture import CONTROL_HEADROOM, WindowsAudioCapture
 from wispr_dragon.client.correction_commands import is_correct_trigger, parse_selection
-from wispr_dragon.client.hotkey import Hotkey, HotkeyMode
-from wispr_dragon.client.websocket_client import WebSocketClient
-from wispr_dragon.client.windows_injector import WindowsTextInjector, sanitize_text
+from wispr_dragon.client.hotkey import Hotkey, HotkeyMode, hotkey_label, normalize_hotkey_name
+from wispr_dragon.client.settings import ApplyResult, normalize_settings, validate_settings
+from wispr_dragon.client.settings import validate_setup  # noqa: F401 - public re-export
+from wispr_dragon.client.websocket_client import (
+    REASON_SERVER_FULL,
+    ProbeResult,
+    WebSocketClient,
+    pin_websockets_logging,
+    probe_server,
+)
+from wispr_dragon.client.windows_injector import (
+    WindowsTextInjector,
+    _settle_seconds,
+    sanitize_text,
+)
 
 # 30 ms of int16 mono silence at 16 kHz, used to flush the server's VAD when
 # the hotkey releases so the last word of a phrase doesn't get buffered.
@@ -51,6 +64,9 @@ _RETRY_KICK_MIN_S = 5.0
 
 # main()'s exit code when --no-tray hits an auth rejection (nothing to idle for).
 EXIT_AUTH_FAILED = 4
+
+# "No microphone to fall back to" marker (None means the system default).
+_NO_FALLBACK = object()
 
 _monotonic = time.monotonic  # indirection so tests can drive the clock
 
@@ -102,9 +118,12 @@ _DEFAULT_CONFIG = {
     "server_url": "ws://localhost:8765",
     "api_key": "",
     "sample_rate": 16000,
+    # None (system default), a microphone name (what Settings stores), or a
+    # legacy PortAudio index — see client/audio_devices.py.
     "device": None,
     "mode": "ptt",
     "hotkey": "ctrl_r",
+    "allow_injected_hotkey": False,
     "inject_method": "paste",
 }
 
@@ -142,29 +161,6 @@ def needs_setup(config: dict) -> bool:
     and needs no config-schema addition. Pure: no Qt, no IO.
     """
     return not config.get("api_key") or not config.get("server_url")
-
-
-def validate_setup(server_url: str, api_key: str) -> tuple[bool, str]:
-    """Validate setup-dialog input. Returns (ok, error_message).
-
-    Pure helper carrying the dialog's validation weight so it tests without a
-    display. Accepts only ``ws://``/``wss://`` URLs with a host; rejects blank
-    keys. ``error_message`` is "" when ok.
-    """
-    from urllib.parse import urlparse
-
-    url = (server_url or "").strip()
-    key = (api_key or "").strip()
-    if not key:
-        return False, "API key is required."
-    if not url:
-        return False, "Server URL is required."
-    parsed = urlparse(url)
-    if parsed.scheme not in ("ws", "wss"):
-        return False, "Server URL must start with ws:// or wss://"
-    if not parsed.netloc:
-        return False, "Server URL must include a host, e.g. ws://192.168.1.10:8765"
-    return True, ""
 
 
 async def call_outside_task(fn: Callable, *args):
@@ -257,8 +253,10 @@ class WisprDragonClient:
         # Correlates utterance_start/end with the transcript the server returns.
         self._utterance_id: Optional[str] = None
         # Server refused us with "already connected" (close 4000) since the
-        # last `ready`; notified once per episode.
+        # last `ready`; notified once per episode. _server_full: the refusal
+        # said the server is at its connection limit (close reason server_full).
         self._server_busy = False
+        self._server_full = False
         # Hotkey pressed while not connected: notified once per outage, and
         # the reconnect backoff is cut short at most every few seconds.
         self._offline_notified = False
@@ -267,6 +265,20 @@ class WisprDragonClient:
         self._correction_timer = None
         # Process exit code for main() (non-zero: e.g. --no-tray auth failure).
         self.exit_code = 0
+        # True once run() has built the hotkey + audio capture: from then on,
+        # Settings applies changes to them live (before, it only stores them).
+        self._components_started = False
+        # The server has sent `ready` on the current connection.
+        self._link_ready = False
+        # Microphone to go back to if a device chosen in Settings fails to
+        # open (_NO_FALLBACK when no switch is pending).
+        self._device_fallback = _NO_FALLBACK
+        # Settings changed the microphone while the audio loop was waiting to
+        # retry a failed one: retry now instead of after the backoff.
+        self._audio_kick = False
+        # Bumped when Settings replaces the hotkey listener; state changes
+        # carry the generation of the listener that produced them.
+        self._hotkey_generation = 0
 
     # --- config -----------------------------------------------------------
 
@@ -361,14 +373,14 @@ class WisprDragonClient:
             self.injector.method,
         )
 
-        # First-run setup: if the client has no usable config, prompt for the
-        # server URL + key before connecting. GUI-only — the --no-tray path is
-        # handled in main() and never reaches here unconfigured. The modal runs
-        # outside this Task (see call_outside_task).
+        # First-run setup: if the client has no usable config, open Settings on
+        # the Connection tab before connecting (Save applies + persists it).
+        # GUI-only — the --no-tray path is handled in main() and never reaches
+        # here unconfigured. The modal runs outside this Task (see
+        # call_outside_task).
         if needs_setup(self.config) and not self.no_tray:
-            if await call_outside_task(self._prompt_setup):
-                self._try_save_config()
-            else:
+            await call_outside_task(self._prompt_setup)
+            if needs_setup(self.config):
                 # Cancelled: idle in the tray, unconfigured. Build the tray so
                 # the user can open Settings later, but don't connect.
                 self.unconfigured = True
@@ -387,6 +399,7 @@ class WisprDragonClient:
             self._build_ws_client()
 
         self._start_hotkey()
+        self._components_started = True
         if not self.no_tray:
             self._start_tray()
             if self.tray is None and self.hotkey is None:
@@ -429,7 +442,7 @@ class WisprDragonClient:
         self.hotkey = Hotkey(
             key_name=key_name,
             mode=mode,
-            on_active_changed=self._on_hotkey_changed,
+            on_active_changed=self._hotkey_callback(self._hotkey_generation),
             # Opt-in for software triggers (VoiceAttack, AutoHotkey, Stream
             # Deck, pedals); off so our own paste chord can't drive the hotkey.
             allow_injected=bool(self.config.get("allow_injected_hotkey", False)),
@@ -441,7 +454,7 @@ class WisprDragonClient:
             self.hotkey = None
             self.hotkey_error = (
                 f"Could not register the dictation hotkey {key_name!r} ({e}). "
-                f"Fix \"hotkey\" in {self.config_path} and restart the client."
+                "Choose another one in Settings (tray menu)."
             )
             return
         logger.info("Hotkey mode: %s (key=%s)", mode.value, key_name)
@@ -539,7 +552,16 @@ class WisprDragonClient:
         )
 
     async def _run_audio(self) -> None:
-        """Keep the microphone stream open, reopening it if it fails."""
+        """Keep the microphone stream open, reopening it if it fails.
+
+        Also where a microphone change from Settings lands: the capture stops
+        to reopen on the new device, and if that device then fails — to open,
+        or within its first _AUDIO_HEALTHY_S of recording (e.g. a Bluetooth
+        hands-free endpoint that opens but never delivers) — the previous one
+        is restored (and the user told) rather than leaving dictation dead.
+        A missing microphone keeps being retried; the capture rescans the
+        device list before each retry, so it is found once plugged back in.
+        """
         loop = asyncio.get_running_loop()
         delay = _AUDIO_RETRY_MIN_S
         notified = False
@@ -548,9 +570,18 @@ class WisprDragonClient:
             await self.audio_capture.start(self.audio_queue)
             if not self._running:
                 return
-            if loop.time() - started >= _AUDIO_HEALTHY_S:
+            capture = self.audio_capture
+            if capture.take_restart():
                 delay, notified = _AUDIO_RETRY_MIN_S, False
-            error = self.audio_capture.error or "the audio stream stopped unexpectedly"
+                continue  # switched in Settings: reopen on the new device now
+            healthy = loop.time() - started >= _AUDIO_HEALTHY_S
+            fallback, self._device_fallback = self._device_fallback, _NO_FALLBACK
+            if fallback is not _NO_FALLBACK and not healthy:
+                self._revert_device(fallback)
+                continue
+            if healthy:
+                delay, notified = _AUDIO_RETRY_MIN_S, False
+            error = capture.error or "the audio stream stopped unexpectedly"
             logger.error("Microphone unavailable (%s) — retrying in %d s", error, delay)
             if not notified:
                 notified = True
@@ -558,15 +589,42 @@ class WisprDragonClient:
                     "Microphone unavailable",
                     f"{error}\nCheck the input device; retrying automatically.",
                 )
-            await self._sleep_unless_stopped(delay)
+            await self._sleep_unless_stopped(delay, wake=self._take_audio_kick)
             delay = min(delay * 2, _AUDIO_RETRY_MAX_S)
 
-    async def _sleep_unless_stopped(self, seconds: float) -> None:
+    def _revert_device(self, fallback) -> None:
+        """The microphone picked in Settings didn't work: go back to ``fallback``."""
+        capture = self.audio_capture
+        failed = capture.device
+        error = capture.error or (
+            "it stopped delivering audio" if capture.opened else "it could not be opened")
+        capture.device = fallback
+        self.config["device"] = fallback
+        self._try_save_config()
+        logger.error(
+            "Could not open %s (%s) — back on %s",
+            audio_devices.describe_setting(failed), error,
+            audio_devices.describe_setting(fallback),
+        )
+        self._notify(
+            "Microphone not changed",
+            f"Could not open {audio_devices.describe_setting(failed)} ({error}). "
+            f"Still using {audio_devices.describe_setting(fallback)}.",
+        )
+
+    def _take_audio_kick(self) -> bool:
+        kick, self._audio_kick = self._audio_kick, False
+        return kick
+
+    async def _sleep_unless_stopped(
+        self, seconds: float, wake: Optional[Callable[[], bool]] = None
+    ) -> None:
+        """Sleep ``seconds``; end early on stop() or once ``wake()`` is true."""
         loop = asyncio.get_running_loop()
         end = loop.time() + seconds
         while self._running:
             remaining = end - loop.time()
-            if remaining <= 0:
+            if remaining <= 0 or (wake is not None and wake()):
                 return
             await asyncio.sleep(min(0.25, remaining))
 
@@ -637,10 +695,20 @@ class WisprDragonClient:
         )
 
     def _prompt_setup(self) -> bool:
-        """Show the modal setup dialog. Returns True if saved, False if cancelled.
+        """First-run setup: the Settings window. True if settings were saved."""
+        return self._show_settings(first_run=True)
+
+    def open_settings(self) -> None:
+        """Open the Settings window from the tray; Save applies changes live."""
+        self._show_settings()
+
+    def _show_settings(self, first_run: bool = False) -> bool:
+        """Show the modal Settings window. True if Save applied settings.
 
         Blocks in QDialog.exec(): call it from a Qt slot or via
-        call_outside_task(), never directly inside an asyncio Task.
+        call_outside_task(), never directly inside an asyncio Task. Save calls
+        apply_settings() while the window is still open, so a setting that
+        can't be applied is reported there.
 
         Requires a QApplication (tray path). Returns False if Qt is unavailable
         so callers fall back to the unconfigured/idle behaviour.
@@ -653,53 +721,243 @@ class WisprDragonClient:
             return False
         try:
             from PyQt6.QtWidgets import QApplication
-            from wispr_dragon.client.setup_dialog import SetupDialog
+            from wispr_dragon.client.settings_dialog import SettingsDialog
         except ImportError as e:
-            logger.warning("Setup dialog unavailable (%s)", e)
+            logger.warning("Settings window unavailable (%s)", e)
             return False
         if QApplication.instance() is None:
             return False
         # Hold a reference for the dialog's lifetime (the QAction GC lesson).
-        self._setup_dialog = SetupDialog(self.config)
+        self._setup_dialog = SettingsDialog(
+            self._settings_view(self.config),
+            apply=self.apply_settings,
+            test_connection=self.check_connection,
+            on_capture_active=self._set_hotkey_suspended,
+            first_run=first_run,
+        )
         try:
-            accepted = bool(self._setup_dialog.exec())
-            if accepted:
-                result = self._setup_dialog.result_config()
-                if result:
-                    self.config = result
-                    return True
-            return False
+            self._setup_dialog.exec()
+            return bool(self._setup_dialog.applied)
         finally:
             self._setup_dialog = None
 
-    def open_settings(self) -> None:
-        """Open the setup dialog at runtime (from the tray) and apply changes.
+    def _settings_view(self, config: dict) -> dict:
+        """``config`` as Settings should show it: the mode actually in effect
+        (a --mode override wins over the stored one)."""
+        shown = dict(config)
+        if self._mode_override:
+            shown["mode"] = self._mode_override
+        return shown
 
-        On a server URL / key change, reconnect promptly with the new values.
-        If the client was idling unconfigured (setup cancelled, or the server
-        rejected the key), this transitions it into the connect path.
+    def apply_settings(self, new: dict) -> ApplyResult:
+        """Apply a saved Settings window to the running client, then persist.
+
+        Unknown config keys are preserved. Each part is applied live —
+        connection (reconnect), microphone (stream reopened), hotkey / mode /
+        software triggers (listener re-registered), text output (injector
+        updated). A part that fails keeps its previous value, and its error is
+        returned; the client is never left without a working setting. Before
+        run() has built the hotkey + audio capture (first-run setup), the
+        settings are only stored: run() then starts with them.
         """
-        old = (self.config.get("server_url"), self.config.get("api_key"))
-        if not self._prompt_setup():
-            return
-        self._try_save_config()
-        new = (self.config.get("server_url"), self.config.get("api_key"))
+        old = dict(self.config)
+        merged = dict(old)
+        merged.update(new)
+        merged = normalize_settings(merged)
+        problems = validate_settings(merged)
+        if problems:
+            return ApplyResult(config=self._settings_view(old), errors=problems)
+        errors: list[str] = []
 
-        if self.unconfigured:
-            # run()'s idle loop will pick this up and build the ws_client.
-            self.unconfigured = False
-            logger.info("Settings entered — connecting")
+        # Mode: the window shows a --mode override as the current mode. Saving
+        # that unchanged keeps the stored value; picking another drops it.
+        if self._mode_override:
+            if merged.get("mode") == self._mode_override:
+                if "mode" in old:
+                    merged["mode"] = old["mode"]
+                else:
+                    merged.pop("mode", None)
+            else:
+                self._mode_override = None
+
+        self._apply_output(old, merged)
+
+        error = self._apply_hotkey_settings(merged)
+        if error:
+            errors.append(error)
+            if self.hotkey is not None:
+                merged["hotkey"] = self.hotkey.key_name
+            else:
+                merged["hotkey"] = old.get("hotkey", _DEFAULT_CONFIG["hotkey"])
+
+        error = self._apply_device_setting(old.get("device"), merged.get("device"))
+        if error:
+            errors.append(error)
+            merged["device"] = old.get("device")
+
+        self.config = merged
+        try:
+            self._save_config()
+        except Exception as e:
+            logger.error("Could not save config %s: %s", self.config_path, e)
+            errors.append(
+                f"The settings are in effect but could not be saved to "
+                f"{self.config_path} ({e}); they will be lost when the client restarts."
+            )
+
+        self._apply_connection(old, merged)
+        if self.tray is not None:
+            with contextlib.suppress(Exception):
+                self.tray.sync_mode(self._resolve_mode())
+        logger.info("Settings applied%s", f" with {len(errors)} problem(s)" if errors else "")
+        return ApplyResult(config=self._settings_view(merged), errors=errors)
+
+    def _apply_output(self, old: dict, new: dict) -> None:
+        """Text output: method + clipboard settle delay, live (Windows only;
+        the injector is inert elsewhere)."""
+        if not getattr(self.injector, "available", False):
             return
-        if new != old and self.ws_client is not None:
+        method = new.get("inject_method", "paste")
+        if method != getattr(self.injector, "method", method):
+            self.injector.set_method(method)
+            logger.info("Text output method -> %s", method)
+        if new.get("paste_settle_ms") != old.get("paste_settle_ms"):
+            self.injector.paste_settle_s = _settle_seconds(new.get("paste_settle_ms"))
+
+    def _mode_for(self, config: dict) -> HotkeyMode:
+        raw = self._mode_override or config.get("mode", "ptt")
+        try:
+            return HotkeyMode(raw)
+        except ValueError:
+            return HotkeyMode.PTT
+
+    def _apply_hotkey_settings(self, new: dict) -> Optional[str]:
+        """Hotkey key / mode / software triggers, live. Error text or None."""
+        if not self._components_started:
+            return None  # run() starts the hotkey from the saved config
+        key = normalize_hotkey_name(new.get("hotkey", _DEFAULT_CONFIG["hotkey"]))
+        mode = self._mode_for(new)
+        allow = bool(new.get("allow_injected_hotkey", False))
+        error = None
+        if self.hotkey is None or key != normalize_hotkey_name(self.hotkey.key_name):
+            error = self._replace_hotkey(key, mode, allow)
+            if error is None:
+                return None
+        # Same key (or the new key failed): adjust the running listener.
+        if self.hotkey is not None:
+            if self.hotkey.mode != mode:
+                self.hotkey.set_mode(mode)
+            if self.hotkey.allow_injected != allow:
+                self.hotkey.set_allow_injected(allow)
+        return error
+
+    def _replace_hotkey(self, key: str, mode: HotkeyMode, allow: bool) -> Optional[str]:
+        """Register ``key`` before releasing the old hotkey, so a key that
+        can't be registered leaves the old one working."""
+        generation = self._hotkey_generation + 1
+        candidate = Hotkey(
+            key_name=key,
+            mode=mode,
+            on_active_changed=self._hotkey_callback(generation),
+            allow_injected=allow,
+        )
+        try:
+            candidate.start()
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                candidate.stop()
+            logger.error("Could not register hotkey %r: %s", key, e)
+            kept = (f" Still using {hotkey_label(self.hotkey.key_name)}."
+                    if self.hotkey is not None else "")
+            return f"Could not register the hotkey {hotkey_label(key)} ({e}).{kept}"
+        previous = self.hotkey
+        # From here on, events the old listener already queued are ignored
+        # (_apply_hotkey_event), so none can reopen the mic after the swap.
+        self._hotkey_generation = generation
+        self.hotkey = candidate
+        self.hotkey_error = None
+        if previous is not None:
+            previous.stop()
+        # Checked after stop(): the new listener starts idle, so a mic left open
+        # by the old one (held / toggled on, or a press that raced the swap) is
+        # closed to match.
+        was_active = previous is not None and previous.active
+        gate_open = self.audio_capture is not None and not self.audio_capture.paused
+        if was_active or gate_open:
+            self._apply_active(False)
+        logger.info("Hotkey -> %s (mode=%s)", key, mode.value)
+        return None
+
+    def _apply_device_setting(self, old_value, new_value) -> Optional[str]:
+        """Microphone, live: check the new device, then reopen the stream on it."""
+        try:
+            new_device = audio_devices.normalize_setting(new_value)
+            old_device = audio_devices.normalize_setting(old_value)
+        except ValueError as e:
+            return f"Microphone: {e}"
+        capture = self.audio_capture
+        if new_device == old_device or capture is None or not self._components_started:
+            return None
+        try:
+            index = capture.check_device(new_device)
+        except Exception as e:
+            logger.error("Microphone %s unusable: %s",
+                         audio_devices.describe_setting(new_device), e)
+            return (f"Could not use {audio_devices.describe_setting(new_device)}: {e}. "
+                    f"Still using {audio_devices.describe_setting(capture.device)}.")
+        if capture.running and capture.opened and capture.opened_index == index:
+            # Same stream (e.g. a legacy index now stored by name): no reopen.
+            capture.device = new_device
+            return None
+        self._device_fallback = capture.device if capture.running else _NO_FALLBACK
+        if not capture.switch_device(new_device):
+            self._audio_kick = True  # waiting to retry a failed mic: retry now
+        logger.info("Microphone -> %s", audio_devices.describe_setting(new_device))
+        return None
+
+    def _apply_connection(self, old: dict, new: dict) -> None:
+        """Server URL / key: connect if idle-unconfigured, else reconnect."""
+        if self.unconfigured:
+            if not needs_setup(new):
+                # run()'s idle loop will pick this up and build the ws_client.
+                self.unconfigured = False
+                logger.info("Settings entered — connecting")
+            return
+        before = (old.get("server_url"), old.get("api_key"))
+        after = (new.get("server_url"), new.get("api_key"))
+        if after != before and self.ws_client is not None:
             logger.info("Server settings changed — reconnecting")
-            self.ws_client.server_url = self.config.get("server_url", "ws://localhost:8765")
-            self.ws_client.api_key = self.config.get("api_key", "")
+            self.ws_client.server_url = new.get("server_url", "ws://localhost:8765")
+            self.ws_client.api_key = new.get("api_key", "")
             self.ws_client.reconnect_now()
             # Drop the current socket; run()'s loop re-establishes it.
             if self._loop is not None:
                 asyncio.run_coroutine_threadsafe(
                     self.ws_client._close_socket(), self._loop
                 )
+
+    def check_connection(self, server_url: str, api_key: str) -> ProbeResult:
+        """Settings' "Test connection" (runs on a worker thread).
+
+        With the settings this client is already connected with, report the
+        live link — a second handshake would only be refused as "busy" by the
+        one-connection server. Otherwise do a real authenticated handshake.
+        """
+        url, key = (server_url or "").strip(), (api_key or "").strip()
+        ws = self.ws_client
+        if (ws is not None and self._link_ready and ws.is_connected
+                and url == ws.server_url and key == ws.api_key):
+            version = getattr(ws, "server_version", None)
+            server = f" (server {version})" if version else ""
+            return ProbeResult(True, f"Connected: this client is online with these "
+                                     f"settings{server}.")
+        return probe_server(url, key)
+
+    def _set_hotkey_suspended(self, suspended: bool) -> None:
+        """Settings' "Press a key" capture: keep the dictation hotkey from
+        reacting to the key being captured."""
+        if self.hotkey is not None:
+            self.hotkey.set_suspended(suspended)
 
     # --- hotkey integration ----------------------------------------------
 
@@ -721,10 +979,24 @@ class WisprDragonClient:
         except Exception as e:
             logger.warning("Could not persist mode change: %s", e)
 
-    def _on_hotkey_changed(self, active: bool) -> None:
-        """Hotkey callback — runs on pynput's listener thread."""
-        if self._loop is not None:
-            self._loop.call_soon_threadsafe(self._apply_active, active)
+    def _hotkey_callback(self, generation: int) -> Callable[[bool], None]:
+        """``on_active_changed`` for the hotkey listener of ``generation``.
+
+        Runs on pynput's listener thread; hands the change to the event loop.
+        """
+        def on_changed(active: bool) -> None:
+            loop = self._loop
+            if loop is not None:
+                loop.call_soon_threadsafe(self._apply_hotkey_event, generation, active)
+        return on_changed
+
+    def _apply_hotkey_event(self, generation: int, active: bool) -> None:
+        """A hotkey state change, on the loop. Changes from a listener that
+        Settings has since replaced are dropped."""
+        if generation != self._hotkey_generation:
+            logger.debug("Ignoring a state change from a replaced hotkey listener")
+            return
+        self._apply_active(active)
 
     def _utterance_framing(self) -> bool:
         """True when the server can transcribe a whole hotkey-delimited utterance."""
@@ -999,19 +1271,34 @@ class WisprDragonClient:
                 connect_failed, disconnected, reconnecting (n))
         """
         logger.info("Status: %s", status)
+        self._link_ready = status == "ready"
         if status == "ready":
             self._server_busy = False
             self._offline_notified = False
         elif status in ("connect_failed", "unauthorized"):
             # A different problem now; "server busy" no longer describes it.
             self._server_busy = False
-        elif status == "busy" and not self._server_busy:
-            self._server_busy = True
-            self._notify(
-                "Server busy",
-                "Another client is connected to the Wispr Dragon server. "
-                "Retrying automatically; quit the other client to connect.",
+        elif status == "busy":
+            # 4000's close reason: a multi-client server at its connection
+            # limit ("server_full") vs an older single-connection server.
+            self._server_full = (
+                getattr(self.ws_client, "busy_reason", None) == REASON_SERVER_FULL
             )
+            if not self._server_busy:
+                self._server_busy = True
+                if self._server_full:
+                    self._notify(
+                        "Server full",
+                        "The Wispr Dragon server has reached its connection limit. "
+                        "Retrying automatically; disconnect another device or raise "
+                        "max_connections on the server.",
+                    )
+                else:
+                    self._notify(
+                        "Server busy",
+                        "Another client is connected to the Wispr Dragon server. "
+                        "Retrying automatically; quit the other client to connect.",
+                    )
         if self.tray is None:
             return
         if status in ("connected", "ready"):
@@ -1019,7 +1306,10 @@ class WisprDragonClient:
         elif status == "unauthorized":
             self.tray.set_status("authentication failed")
         elif self._server_busy:
-            self.tray.set_status("server busy - another client is connected")
+            self.tray.set_status(
+                "server full - connection limit reached, retrying" if self._server_full
+                else "server busy - another client is connected"
+            )
         elif status.startswith("reconnecting") or status in ("disconnected", "connect_failed"):
             self.tray.set_status("not connected - retrying")
 
@@ -1048,6 +1338,9 @@ def configure_logging(
     """
     root = logging.getLogger()
     root.setLevel(level)
+    # Even at DEBUG, the websockets library must not log the Authorization
+    # header (the API key); websocket_client pins its loggers at INFO.
+    pin_websockets_logging()
     if sys.stderr is not None:
         stream = logging.StreamHandler()
         stream.setFormatter(logging.Formatter(

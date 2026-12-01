@@ -143,3 +143,18 @@ def test_notify_after_stop_is_a_noop(qapp, fake_client):
     tray.start()
     tray.stop()
     tray.notify("title", "message")  # must not raise
+
+
+def test_sync_mode_updates_the_toggle_item_without_calling_back(qapp, fake_client):
+    """Settings changed the mode: the tray reflects it, and must not echo the
+    change back through set_mode()."""
+    tray = TrayApp(fake_client)
+    tray.start()
+    try:
+        tray.sync_mode(HotkeyMode.TOGGLE)
+        assert tray.toggle_action.isChecked()
+        tray.sync_mode(HotkeyMode.PTT)
+        assert not tray.toggle_action.isChecked()
+        fake_client.set_mode.assert_not_called()
+    finally:
+        tray.stop()

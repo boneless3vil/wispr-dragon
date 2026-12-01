@@ -3,14 +3,37 @@
 import asyncio
 import json
 import logging
+from dataclasses import dataclass
 from typing import Optional, Callable
 import websockets
 
 logger = logging.getLogger(__name__)
 
+# The websockets library logs every handshake header -- "Authorization: Bearer
+# <api key>" included -- and every frame at DEBUG; it decides per connection,
+# via isEnabledFor(DEBUG). Its loggers are kept at INFO whatever the root
+# level, so a verbose / debug log can never write the API key to client.log.
+_WEBSOCKETS_LOGGERS = ("websockets", "websockets.client")
+
+
+def pin_websockets_logging() -> None:
+    """Keep the websockets loggers at INFO or above (see above). Idempotent."""
+    for name in _WEBSOCKETS_LOGGERS:
+        pinned = logging.getLogger(name)
+        if pinned.level == logging.NOTSET or pinned.level < logging.INFO:
+            pinned.setLevel(logging.INFO)
+
+
+pin_websockets_logging()
+
 # Close codes the server uses to refuse a connection (server/websocket_server.py).
-CLOSE_ALREADY_CONNECTED = 4000  # another client holds the single connection slot
+# 4000: no free connection. The close *reason* says why: "server_full" from a
+# multi-client server at its max_connections, "already_connected" from older
+# single-connection servers. Either way the client backs off and retries.
+CLOSE_ALREADY_CONNECTED = 4000
 CLOSE_UNAUTHORIZED = 4001       # bad / missing API key
+REASON_SERVER_FULL = "server_full"
+REASON_ALREADY_CONNECTED = "already_connected"
 
 # Reconnect backoff: min(2 ** attempt, cap) seconds. There is deliberately no
 # attempt limit — a server that is down or still loading its model is a
@@ -69,8 +92,11 @@ class WebSocketClient:
         self._wake: Optional[asyncio.Event] = None
         self._in_backoff = False
         self._skip_backoff = False
-        # The last session ended in a 4000 refusal (shorter backoff cap).
+        # The last session ended in a 4000 refusal (shorter backoff cap), and
+        # the reason the server gave for it ("server_full", "already_connected"
+        # or whatever an older server sent) — read by the app for its wording.
         self._refused_busy = False
+        self.busy_reason: Optional[str] = None
         # In-flight connect() task, so a settings change can abandon it; and a
         # counter bumped on each settings change, so a connect that completes
         # with the *old* settings is recognised and redone.
@@ -81,6 +107,7 @@ class WebSocketClient:
         # until we connect (and for old servers that never send it), which is
         # what the client uses to decide whether utterance framing is available.
         self.server_features: list = []
+        self.server_version: Optional[str] = None
 
     def supports(self, feature: str) -> bool:
         """True if the connected server advertised ``feature``."""
@@ -119,6 +146,7 @@ class WebSocketClient:
 
     async def _open_socket(self):
         """Open a connection with the current settings; None on failure."""
+        pin_websockets_logging()  # before the handshake headers are written
         try:
             logger.info("Connecting to %s", self.server_url)
             return await websockets.connect(
@@ -246,6 +274,7 @@ class WebSocketClient:
 
                         if msg_type == "ready":
                             self.server_features = list(data.get("features") or [])
+                            self.server_version = data.get("server_version")
                             # The server has accepted us: this is a working
                             # session, so the backoff starts over next time.
                             self._reconnect_count = 0
@@ -282,8 +311,8 @@ class WebSocketClient:
             logger.error("Error in listen: %s", e)
             self._emit(self.on_error, f"Listen error: {e}")
 
-    def _handle_close_code(self, code: Optional[int]) -> None:
-        """React to how the server ended the session."""
+    def _handle_close_code(self, code: Optional[int], reason: Optional[str] = None) -> None:
+        """React to how the server ended the session (code + close reason)."""
         self._refused_busy = code == CLOSE_ALREADY_CONNECTED
         if code == CLOSE_UNAUTHORIZED:
             # Reconnecting would just storm the server with the same bad key,
@@ -294,9 +323,13 @@ class WebSocketClient:
             self._emit(self.on_error, "Authentication failed — check the API key")
             self._emit(self.on_status, "unauthorized")
         elif code == CLOSE_ALREADY_CONNECTED:
-            logger.warning(
-                "Server busy (another client is connected) - retrying with backoff"
-            )
+            self.busy_reason = reason or None
+            if reason == REASON_SERVER_FULL:
+                logger.warning("Server full (connection limit reached) - retrying with backoff")
+            else:
+                logger.warning(
+                    "Server busy (another client is connected) - retrying with backoff"
+                )
             self._emit(self.on_status, "busy")
         elif code is not None:
             logger.info("Connection closed (code=%s)", code)
@@ -443,7 +476,9 @@ class WebSocketClient:
 
             # Checked here rather than in listen(): if the feeder notices the
             # dead socket first, listen() is cancelled before it sees the close.
-            self._handle_close_code(getattr(ws, "close_code", None))
+            self._handle_close_code(
+                getattr(ws, "close_code", None), getattr(ws, "close_reason", None)
+            )
 
             # Tear down this connection but keep the client running so the
             # loop's reconnect path (with backoff) re-establishes it.
@@ -522,3 +557,118 @@ def _close_code(exc: Exception) -> Optional[int]:
     if rcvd is not None:
         return getattr(rcvd, "code", None)
     return getattr(exc, "code", None)
+
+
+def _close_reason(exc: Exception) -> Optional[str]:
+    """Close reason carried by a websockets ConnectionClosed, if any."""
+    rcvd = getattr(exc, "rcvd", None)
+    if rcvd is not None:
+        return getattr(rcvd, "reason", None)
+    return getattr(exc, "reason", None)
+
+
+# --- "Test connection" (Settings window) -------------------------------------
+
+PROBE_TIMEOUT_S = 5.0
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Outcome of a connection test; ``message`` is shown to the user."""
+
+    ok: bool
+    message: str
+
+
+def _probe_closed(code: Optional[int], reason: Optional[str] = None) -> ProbeResult:
+    if code == CLOSE_UNAUTHORIZED:
+        return ProbeResult(False, "The server rejected the API key. Run the server "
+                                  "with --print-key to see the right one.")
+    if code == CLOSE_ALREADY_CONNECTED:
+        # The server authenticates *before* its capacity check
+        # (server/websocket_server.py handler), so a "busy / full" refusal
+        # means the key was accepted.
+        if reason == REASON_SERVER_FULL:
+            return ProbeResult(True, "Server reachable and the API key was accepted, but "
+                                     "the server is full: its connection limit is reached "
+                                     "(this client may be one of them), so the test "
+                                     "stopped there.")
+        return ProbeResult(True, "Server reachable and the API key was accepted. Another "
+                                 "client is connected (this one, if it is running), so "
+                                 "the test stopped there.")
+    return ProbeResult(False, f"The server closed the connection (code {code}).")
+
+
+async def probe_server_async(
+    server_url: str, api_key: str, timeout: float = PROBE_TIMEOUT_S
+) -> ProbeResult:
+    """One authenticated handshake: is the server there, and is the key good?
+
+    Never raises. A successful probe briefly holds the server's connection
+    slot and closes straight after the ``ready`` greeting.
+    """
+    url = (server_url or "").strip()
+    pin_websockets_logging()  # the probe sends the API key too
+    try:
+        ws = await asyncio.wait_for(
+            websockets.connect(
+                url,
+                extra_headers={"Authorization": f"Bearer {(api_key or '').strip()}"},
+                open_timeout=timeout,
+                close_timeout=1,
+            ),
+            timeout + 1,
+        )
+    except websockets.exceptions.InvalidURI:
+        return ProbeResult(False, f"{url!r} is not a valid WebSocket URL.")
+    except websockets.exceptions.InvalidStatusCode as e:
+        status = getattr(e, "status_code", None)
+        if status in (401, 403):
+            return _probe_closed(CLOSE_UNAUTHORIZED)
+        return ProbeResult(False, f"{url} answered, but not as a Wispr Dragon server "
+                                  f"(HTTP {status}).")
+    except (asyncio.TimeoutError, TimeoutError):  # before OSError: a subclass
+        return ProbeResult(False, f"No answer from {url} within {timeout:g} s. Check "
+                                  "the address, the port and the server's firewall.")
+    except OSError as e:
+        return ProbeResult(False, f"Could not reach {url}: {e.strerror or e}. Is the "
+                                  "server running?")
+    except Exception as e:
+        return ProbeResult(False, f"Could not connect to {url}: {e}")
+
+    try:
+        try:
+            message = await asyncio.wait_for(ws.recv(), timeout)
+        except websockets.exceptions.ConnectionClosed as e:
+            return _probe_closed(_close_code(e), _close_reason(e))
+        except (asyncio.TimeoutError, TimeoutError):
+            # Still open and no refusal: accepted (a server too old to greet).
+            return ProbeResult(True, "Connected and the API key was accepted.")
+        version = None
+        if isinstance(message, str):
+            try:
+                data = json.loads(message)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("type") == "ready":
+                version = data.get("server_version")
+        if version:
+            return ProbeResult(True, f"Connected: server {version} accepted the API key.")
+        return ProbeResult(True, "Connected and the API key was accepted.")
+    finally:
+        try:
+            await asyncio.wait_for(ws.close(), timeout=_CLOSE_WAIT_S)
+        except Exception:
+            pass
+
+
+def probe_server(server_url: str, api_key: str, timeout: float = PROBE_TIMEOUT_S) -> ProbeResult:
+    """Blocking :func:`probe_server_async` on a private event loop.
+
+    For worker threads (the Settings window); never call it on the client's
+    own event-loop thread.
+    """
+    try:
+        return asyncio.run(probe_server_async(server_url, api_key, timeout))
+    except Exception as e:  # pragma: no cover - defensive
+        return ProbeResult(False, f"Connection test failed: {e}")

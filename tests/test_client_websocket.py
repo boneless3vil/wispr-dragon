@@ -13,6 +13,7 @@ import asyncio
 import json
 import socket
 
+import pytest
 import websockets
 
 from wispr_dragon.client import websocket_client as wsc
@@ -470,3 +471,29 @@ def test_is_connected_needs_an_open_socket():
     assert client.is_connected is False
     client.websocket = _HangingSocket()
     assert client.is_connected is True
+
+
+@pytest.mark.parametrize("reason", ["server_full", "already_connected"])
+def test_busy_refusal_reason_is_passed_through_with_the_same_backoff(reason):
+    """A multi-client server at max_connections closes with 4000 "server_full";
+    older servers with 4000 "already_connected". Same status and backoff;
+    only the app's wording differs."""
+
+    async def scenario():
+        async def handler(ws):
+            await ws.close(code=4000, reason=reason)
+
+        server, url = await _serve(handler)
+        statuses = []
+        client = WebSocketClient(url, api_key="", on_status=statuses.append)
+        task = asyncio.create_task(client.run(asyncio.Queue()))
+        try:
+            await _wait_for(lambda: "busy" in statuses, timeout=3)
+            seen = (client.busy_reason, client._refused_busy)
+        finally:
+            await _stop(client, task, server)
+        return seen, statuses
+
+    (busy_reason, refused_busy), statuses = asyncio.run(scenario())
+    assert busy_reason == reason and refused_busy is True
+    assert "busy" in statuses

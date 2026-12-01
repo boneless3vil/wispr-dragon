@@ -1,7 +1,8 @@
-"""System tray icon for the Windows client.
+"""System tray icon for the client.
 
-Tiny PyQt6 wrapper that exposes the hotkey mode as a checkable menu item and
-a Quit action. Driven by the client — call :meth:`update_recording_state`
+Tiny PyQt6 wrapper that exposes the hotkey mode as a checkable menu item,
+Settings… (the full Settings window) and a Quit action. Driven by the
+client — call :meth:`update_recording_state`
 whenever the hotkey active state flips so the icon and label stay in sync.
 
 This module is imported only when the tray UI is enabled (no ``--no-tray``),
@@ -108,6 +109,17 @@ class TrayApp:
             self.state_action.setText("Recording: ON  ●" if active else "Recording: OFF")
         self._refresh_tooltip()
         self._refresh_icon(active)
+
+    def sync_mode(self, mode: HotkeyMode) -> None:
+        """Reflect a mode changed elsewhere (Settings) in the Toggle item,
+        without re-triggering set_mode()."""
+        if self.toggle_action is None:
+            return
+        self.toggle_action.blockSignals(True)
+        try:
+            self.toggle_action.setChecked(mode == HotkeyMode.TOGGLE)
+        finally:
+            self.toggle_action.blockSignals(False)
 
     def set_status(self, status: str) -> None:
         """Show a connection/problem note in the tooltip ("" clears it)."""
