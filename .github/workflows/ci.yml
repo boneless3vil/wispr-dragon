@@ -48,7 +48,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libportaudio2
+            libegl1 libgl1 libxkbcommon0 libdbus-1-3 libportaudio2 pulseaudio
+
+      - name: Start a sound server (Linux)
+        # Ubuntu 26.04's PortAudio has the PulseAudio backend, and importing
+        # sounddevice fails outright when no PulseAudio server is running.
+        if: runner.os == 'Linux'
+        run: |
+          pulseaudio --start --exit-idle-time=-1
+          pactl info
 
       - name: Install CPU-only torch (Linux)
         # PyPI's Linux torch is the CUDA build (~2.6 GB with the nvidia-* libs);
