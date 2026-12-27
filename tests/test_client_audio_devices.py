@@ -22,6 +22,7 @@ from wispr_dragon.client.audio_devices import (
     resolve_device,
     setting_for_index,
 )
+from wispr_dragon.client.win_endpoints import Endpoint, renames, usb_hardware_id
 
 ANTLION = "Microphone (Antlion USB Microphone)"
 INTEL = "Microphone Array (Intel\xae Smart Sound Technology for Digital Microphones)"
@@ -158,12 +159,70 @@ def test_check_skips_entries_that_cannot_record_16k():
     assert resolve_device(ANTLION, WIN, "win32", check=check) == 8
 
 
-def test_hidden_host_api_is_a_last_resort():
+def test_a_name_never_resolves_to_a_wdm_ks_entry():
+    """It passes the format check but can't be opened with blocking reads."""
     def check(index):
         if index != 10:
             raise RuntimeError("busy")
 
-    assert resolve_device(ANTLION, WIN, "win32", check=check) == 10
+    with pytest.raises(DeviceError, match="busy"):
+        resolve_device(ANTLION, WIN, "win32", check=check)
+
+
+# --- a USB microphone moved to another port ----------------------------------
+
+ANTLION_MOVED = "Microphone (3- Antlion USB Microphone)"
+ANTLION_ID = r"USB\VID_2F96&PID_0200&MI_00"
+# As seen on a real laptop: the new port's numbered name everywhere, the old
+# name only under WDM-KS.
+MOVED_DEVICES = (
+    _dev(ANTLION_MOVED[:31], 0), _dev(ANTLION_MOVED, 1), _dev(ANTLION, 3),
+)
+
+
+def _moved(*endpoints):
+    return DeviceSnapshot(MOVED_DEVICES, WIN_HOSTAPIS, 0, renames(endpoints))
+
+
+def test_a_moved_usb_mic_is_found_by_hardware_id():
+    snapshot = _moved(Endpoint(ANTLION, ANTLION_ID, False),
+                      Endpoint(ANTLION_MOVED, ANTLION_ID, True))
+    assert resolve_device(ANTLION, snapshot, "win32") == 0
+    assert canonical_name(ANTLION, snapshot, "win32") == ANTLION_MOVED, "what Settings shows"
+
+
+def test_a_moved_mic_with_unknown_hardware_is_not_connected():
+    with pytest.raises(DeviceNotFoundError):
+        resolve_device(ANTLION, _moved(), "win32")
+
+
+@pytest.mark.parametrize("endpoints", [
+    # the old name is still in use (a second identical mic)
+    [Endpoint(ANTLION, ANTLION_ID, False), Endpoint(ANTLION, ANTLION_ID, True)],
+    # two active mics of that model
+    [Endpoint(ANTLION, ANTLION_ID, False), Endpoint("a", ANTLION_ID, True),
+     Endpoint("b", ANTLION_ID, True)],
+    # the name belonged to two products
+    [Endpoint(ANTLION, ANTLION_ID, False), Endpoint(ANTLION, "USB\\VID_1", False),
+     Endpoint("a", ANTLION_ID, True)],
+    # not USB: no usable ID
+    [Endpoint(ANTLION, "", False), Endpoint("a", "", True)],
+    # not plugged in
+    [Endpoint(ANTLION, ANTLION_ID, False)],
+])
+def test_no_rename_when_the_match_is_not_certain(endpoints):
+    assert renames(endpoints) == {}
+
+
+@pytest.mark.parametrize("parent, expected", [
+    (r"{1}.USB\VID_2F96&PID_0200&MI_00\7&2C1B4732&1&0000", ANTLION_ID),
+    (r"{1}.usb\vid_2f96&pid_0200&mi_00\7&373bc376&0&0000", ANTLION_ID),
+    (r"{1}.BTHENUM\{0000111F-0000}_VID&000100E0_PID&4115\7&15&0&64", ""),
+    (r"{1}.INTELAUDIO\CTLR_DEV_7A50&LINKTYPE_02\5&288C53EB&0&0000", ""),
+    ("", ""),
+])
+def test_usb_hardware_id(parent, expected):
+    assert usb_hardware_id(parent) == expected
 
 
 def test_every_candidate_failing_is_a_device_error():

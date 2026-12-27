@@ -135,7 +135,8 @@ files. Changes apply when you click **Save** — no restart needed.
 
 If a new microphone or hotkey can't be used, Save says why and the client keeps
 the previous one. If your microphone is unplugged, the client says so and picks
-it up again when you plug it back in. A microphone that has never been seen
+it up again when you plug it back in — on Windows a USB microphone is
+recognised by its hardware ID, so any USB port will do. A microphone that has never been seen
 since the client started may not be in the Settings list until the client
 restarts.
 

@@ -5,6 +5,8 @@ MME, DirectSound, WASAPI and WDM-KS entries at different indices — and those
 indices shift whenever a USB device comes or goes. So the client stores the
 microphone by **name** and resolves it to an index every time the stream
 opens. Legacy configs holding an integer index keep working unchanged.
+On Windows a USB microphone that was renamed by moving it to another port is
+found again by its hardware ID (see client/win_endpoints.py).
 
 MME cuts names to 31 characters. A cut MME entry counts as a device only when
 exactly one full-length name extends it: two "Headset Microphone (Plantronics
@@ -19,8 +21,9 @@ pure over the lists sounddevice returns, so it tests without audio hardware.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional, Union
 
 logger = logging.getLogger(__name__)
@@ -37,13 +40,14 @@ _ALIAS_NAMES = frozenset({"Microsoft Sound Mapper - Input", "Primary Sound Captu
 # Windows host APIs, best first, for a 16 kHz mono stream. MME (what the client
 # has always opened by default) and DirectSound resample in the OS; WASAPI
 # shared mode rejects any rate but the device's own (PaErrorCode -9997); WDM-KS
-# is exclusive kernel streaming.
+# is exclusive kernel streaming, which PortAudio can't read the way we do
+# ("Blocking API not supported yet").
 _WINDOWS_HOSTAPI_RANK = ("MME", "Windows DirectSound", "Windows WASAPI", "Windows WDM-KS")
 
 # Host APIs left out of the picker. WDM-KS exposes raw endpoints ("Stereo Mix",
 # "PC Speaker", "Input ()") and mics Windows itself has disabled; anything real
-# shows up under MME / DirectSound too. A stored name still resolves to a
-# WDM-KS entry as a last resort.
+# shows up under MME / DirectSound too. Names never resolve to one either: it
+# passes the format check, then fails to open.
 _HIDDEN_HOSTAPIS = {"win32": frozenset({"Windows WDM-KS"})}
 
 # Serialises PortAudio re-initialisation against other PortAudio calls made
@@ -78,6 +82,8 @@ class DeviceSnapshot:
     devices: tuple = ()
     hostapis: tuple = ()
     default_input: Optional[int] = None
+    # Former name -> current name of a USB mic that changed ports (Windows).
+    renames: dict = field(default_factory=dict)
 
 
 def query() -> DeviceSnapshot:
@@ -98,7 +104,12 @@ def query() -> DeviceSnapshot:
         return DeviceSnapshot()
     if not isinstance(default_input, int) or default_input < 0:
         default_input = None
-    return DeviceSnapshot(devices, hostapis, default_input)
+    renames = {}
+    if sys.platform == "win32":
+        from wispr_dragon.client import win_endpoints
+
+        renames = win_endpoints.renames(win_endpoints.read_endpoints())
+    return DeviceSnapshot(devices, hostapis, default_input, renames)
 
 
 def refresh() -> bool:
@@ -262,7 +273,9 @@ def normalize_setting(setting) -> DeviceSetting:
 
 def canonical_name(name: str, snapshot: DeviceSnapshot, platform: str) -> str:
     """The picker's name for a stored name (a stored MME-truncated name maps
-    to its full name when that is unambiguous)."""
+    to its full name when that is unambiguous, and the former name of a USB
+    microphone that changed ports to its current one)."""
+    name = snapshot.renames.get(name, name)
     for entry in _entries(snapshot, platform):
         if entry.name == name and entry.canonical is not None:
             return entry.canonical
@@ -279,7 +292,8 @@ def resolve_device(
 
     * None / "" -> None; an int (legacy config) -> that index, unchecked.
     * A name -> the entries that are that device (by full name; an exact raw
-      name too, for a stored truncated name), best host API first. With
+      name too, for a stored truncated name), best host API first; a former
+      name of a USB mic that changed ports counts as its current one. With
       ``check``, the first one ``check`` accepts (so WASAPI is skipped when it
       can't do 16 kHz).
 
@@ -289,11 +303,12 @@ def resolve_device(
     value = normalize_setting(setting)
     if value is None or isinstance(value, int):
         return value
+    value = snapshot.renames.get(value, value)
     rank = _rank_fn(snapshot, platform)
     candidates = sorted(
         (rank(entry.index, entry.api), entry.index)
         for entry in _entries(snapshot, platform)
-        if entry.canonical == value or entry.name == value
+        if not entry.hidden and value in (entry.canonical, entry.name)
     )
     if not candidates:
         raise DeviceNotFoundError(f"Microphone {value!r} is not connected")
