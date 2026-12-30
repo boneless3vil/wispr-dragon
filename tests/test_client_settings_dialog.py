@@ -85,10 +85,20 @@ def _save_btn(dlg):
 def test_opens_on_connection_with_all_sections(make):
     dlg = make()
     assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == [
-        "Connection", "Microphone", "Hotkey", "Text output"]
+        "Connection", "Microphone", "Hotkey", "Text output", "About"]
     assert dlg.tabs.currentIndex() == SettingsDialog.TAB_CONNECTION
     assert "Settings" in dlg.windowTitle()
     assert dlg.key_input.echoMode() == QLineEdit.EchoMode.Password
+
+
+def test_about_shows_the_version_and_github_link(make):
+    from wispr_dragon import __version__
+
+    dlg = make()
+    assert dlg.tabs.tabText(SettingsDialog.TAB_ABOUT) == "About"
+    assert __version__ in dlg.version_label.text()
+    assert 'href="https://github.com/boneless3vil/wispr-dragon"' in dlg.github_link.text()
+    assert dlg.github_link.openExternalLinks()
 
 
 def test_first_run_is_titled_setup(make, qapp):

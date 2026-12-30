@@ -132,6 +132,7 @@ files. Changes apply when you click **Save** — no restart needed.
 | **Microphone** | Your microphones by name, each listed once |
 | **Hotkey** | The dictation key — pick from the list (Right‑Ctrl, Scroll Lock, Pause, Numpad +, F13–F24…) or click **Press a key…** and press it; PTT vs toggle; whether other software (VoiceAttack, Stream Deck…) may trigger the hotkey |
 | **Text output** | Paste vs type, and how long to wait before your clipboard is restored |
+| **About** | The client version and a link to the GitHub page |
 
 If a new microphone or hotkey can't be used, Save says why and the client keeps
 the previous one. If your microphone is unplugged, the client says so and picks

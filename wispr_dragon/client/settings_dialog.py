@@ -1,6 +1,6 @@
 """The client's Settings window (tray "Settings…" and first-run setup).
 
-Tabs: Connection, Microphone, Hotkey, Text output. On Save the window
+Tabs: Connection, Microphone, Hotkey, Text output, About. On Save the window
 validates, then hands the new configuration to an ``apply`` callback
 (``WisprDragonClient.apply_settings``), which applies it to the running
 client — reconnecting, reopening the microphone, re-registering the hotkey —
@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QEvent, QObject, QTimer
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
 from PyQt6.QtGui import QPalette
 from PyQt6.QtWidgets import (
     QApplication,
@@ -41,6 +41,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from wispr_dragon import __version__
 from wispr_dragon.client import audio_devices
 from wispr_dragon.client.hotkey import (
     HotkeyCapture,
@@ -69,6 +70,8 @@ _COLORS = {
     False: {"error": "#c0392b", "warn": "#b45309", "ok": "#436547", "note": "#6b7280"},
     True: {"error": "#f87171", "warn": "#f59e0b", "ok": "#8fbf94", "note": "#9ca3af"},
 }
+
+GITHUB_URL = "https://github.com/boneless3vil/wispr-dragon"
 
 _CAPTURE_TIMEOUT_S = 15.0
 _POLL_MS = 50
@@ -102,7 +105,7 @@ class SettingsDialog(QDialog):
         first_run: title + intro for first-run setup.
     """
 
-    TAB_CONNECTION, TAB_MICROPHONE, TAB_HOTKEY, TAB_OUTPUT = range(4)
+    TAB_CONNECTION, TAB_MICROPHONE, TAB_HOTKEY, TAB_OUTPUT, TAB_ABOUT = range(5)
 
     def __init__(
         self,
@@ -150,6 +153,7 @@ class SettingsDialog(QDialog):
         self.tabs.addTab(self._build_microphone_tab(), "Microphone")
         self.tabs.addTab(self._build_hotkey_tab(), "Hotkey")
         self.tabs.addTab(self._build_output_tab(), "Text output")
+        self.tabs.addTab(self._build_about_tab(), "About")
         layout.addWidget(self.tabs)
 
         layout.addWidget(self._note("Changes take effect as soon as you click Save — "
@@ -353,6 +357,22 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
         layout.addWidget(self._note("Raise this if a slow app (Word, Teams, VS Code) pastes "
                                "your old clipboard instead of the dictation."))
+        layout.addStretch(1)
+        return tab
+
+    def _build_about_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.addWidget(QLabel("<b>Wispr Dragon</b>"))
+        self.version_label = QLabel(f"Client version {__version__}")
+        self.version_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.version_label)
+        self.github_link = QLabel(f'<a href="{GITHUB_URL}">{GITHUB_URL}</a>')
+        self.github_link.setOpenExternalLinks(True)
+        self.github_link.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextBrowserInteraction)
+        layout.addWidget(self.github_link)
         layout.addStretch(1)
         return tab
 
