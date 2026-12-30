@@ -80,9 +80,12 @@ class FasterWhisperEngine(TranscriptionEngine):
             #   temperature=0.0        -> greedy; no sampling fallback to invent from
             #   condition_on_previous_text=False -> a hallucination can't seed the next segment
             #   no_speech_threshold    -> drop segments the model itself judges silent
+            #   hallucination_silence_threshold -> drop low-confidence words crammed in
+            #     around silence, e.g. "Thanks for watching!" after a short phrase
             temperature=0.0,
             condition_on_previous_text=False,
             no_speech_threshold=0.6,
+            hallucination_silence_threshold=0.5,  # needs word_timestamps
         )
 
         segments = []

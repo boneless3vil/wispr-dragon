@@ -443,7 +443,8 @@ index and host API. The easy way to pick a mic is Settings → Microphone.
 | `hotwords` | "" | Comma‑separated terms to favor |
 
 **correction:** `auto_apply_threshold` 3 · `fuzzy_match_score` 85 ·
-`max_hotwords` 100 · `save_audio_segments` false.
+`max_hotwords` 100 (learned words sent to Whisper as hints; only the newest 10 are
+ever sent) · `save_audio_segments` false.
 **security:** `allow_python_scripts`, `allow_yaml_macros`, `allow_program_launch`
 (all true) · `dictation_only` false.
 **server:** `host` 0.0.0.0 · `port` 8765 · `api_key` "" · `max_connections` 8.

@@ -39,14 +39,6 @@ def test_custom_words(tmp_dict):
     assert "Wispr-Dragon" in tmp_dict.custom_words
 
 
-def test_hotwords(tmp_dict):
-    tmp_dict.add_correction("john good win", "John Goodwin")
-    tmp_dict.add_custom_word("ROCm")
-    hotwords = tmp_dict.build_hotwords()
-    assert "John Goodwin" in hotwords
-    assert "ROCm" in hotwords
-
-
 def test_initial_prompt(tmp_dict):
     tmp_dict.add_custom_word("Christopher")
     tmp_dict.add_custom_word("Goodwin")

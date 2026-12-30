@@ -250,14 +250,15 @@ class TestSinglePostProcessing:
 
         assert controller.dictation_box.segments[-1] == "Abc"
 
-    def test_engine_receives_hotwords_and_initial_prompt(self, controller):
+    def test_engine_receives_vocabulary_once(self, controller):
         controller.dictionary.add_custom_word("Kubernetes")
         controller.is_running = True
 
         _run_one_segment(controller, "hello world")
 
         kwargs = controller.engine.transcribe.call_args.kwargs
-        assert "Kubernetes" in kwargs["hotwords"]
+        # In the prompt only: a word in both makes Whisper repeat it.
+        assert "Kubernetes" not in kwargs["hotwords"]
         assert "Kubernetes" in kwargs["initial_prompt"]
 
     def test_without_orchestrator_the_controller_post_processes(self, controller):

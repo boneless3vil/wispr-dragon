@@ -11,6 +11,12 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PATH = Path.home() / ".wispr_dragon" / "user_dictionary.json"
 
+# Most vocabulary the prompt may carry. Longer lists make Whisper append
+# invented text ("Thank you very much.") to short dictation. Measured on
+# medium.en, beam 10, with the engine's silence guard on: 0 of 36 short clips
+# at 5 words, 0-3 at 10, 4 at 20.
+MAX_PROMPT_WORDS = 10
+
 
 class UserDictionary:
     """Stores and manages user corrections, custom words, and phrase replacements.
@@ -157,33 +163,15 @@ class UserDictionary:
         self.phrase_replacements[original.lower()] = replacement
         self._save()
 
-    def build_hotwords(self, max_words: int = 100) -> str:
-        """Build a hotwords string for Whisper from the dictionary.
-
-        Prioritizes high-frequency corrections and custom words.
-        """
-        scored_words: list[tuple[int, str]] = []
-
-        for entry in self.corrections.values():
-            freq = entry.get("frequency", 1)
-            scored_words.append((freq, entry["correct"]))
-
-        for word in self.custom_words:
-            if not any(w == word for _, w in scored_words):
-                scored_words.append((0, word))
-
-        scored_words.sort(key=lambda x: x[0], reverse=True)
-        words = [w for _, w in scored_words[:max_words]]
-        return ", ".join(words)
-
-    def build_initial_prompt(self) -> str:
+    def build_initial_prompt(self, max_words: int = MAX_PROMPT_WORDS) -> str:
         """Build an initial_prompt string containing custom vocabulary.
 
         Whisper uses this as context to bias toward these words.
         """
-        # Newest 50 — words are appended as they're learned, so the head of the
-        # list is the oldest and a fresh word would never reach the prompt.
-        words = self.custom_words[-50:]
-        if not words:
+        # Keep the newest — words are appended as they're learned, so the
+        # head of the list is the oldest.
+        limit = min(max_words, MAX_PROMPT_WORDS)
+        if limit <= 0 or not self.custom_words:
             return ""
+        words = self.custom_words[-limit:]
         return "The following names and terms may appear: " + ", ".join(words) + "."
