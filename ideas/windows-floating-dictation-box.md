@@ -5,7 +5,7 @@ when on, activating the mic while a text field is focused pops up a floating box
 at that field. You dictate into the box (see + correct), then it injects into the
 field. Also rescues fields where direct injection fails.
 
-## Decisions (Owner, 2026-07-15)
+## Decisions (2026-07-15)
 - **Trigger:** **mic-on in a text field** — box appears only when the hotkey/mic
   is active AND an editable field is focused (not on every focus).
 - **Behavior:** **stage then inject** — dictate into the box, correct, then it
@@ -51,7 +51,7 @@ Detecting "there's a text field" in any app is the crux.
 - Multi-monitor / DPI scaling → position using physical screen coords from UIA.
 - Password fields → skip (don't dictate into masked inputs).
 
-## Full Dragon-16.1 capabilities (Owner, 2026-07-15)
+## Full Dragon-16.1 capabilities (2026-07-15)
 The box must have **all** the Dragon Dictation Box capabilities, not just plain
 dictation: **correction, spoken formatting, modes (command/spelling/numbers),
 "scratch that", "correct that"**, etc.

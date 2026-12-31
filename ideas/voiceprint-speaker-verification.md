@@ -3,7 +3,7 @@
 **Goal:** transcribe only the intended user's voice; ignore other people, a TV,
 or a podcast in the background.
 
-## Decisions (Owner, 2026-07-15)
+## Decisions (2026-07-15)
 - **Profiles:** multiple **single-user** profiles with a **selector menu** —
   create/train separate users, *select the active one*. Verify against the
   **currently-selected** profile's voiceprint (NOT N-way "match anyone").
@@ -42,7 +42,7 @@ silent-drop. Optional "rejected: not you" feedback is an additive
   samples > one long read. Store L2-normalized **centroid + per-sample
   embeddings + model id** in `~/.wispr_dragon/voiceprints/<profile>.npz` (0600).
 - Flows: CLI `--enroll [--profile NAME]`, `--reset-voiceprint`, list/select
-  profiles; GUI "Enroll my voice" + profile selector menu (Owner's ask).
+  profiles; GUI "Enroll my voice" + profile selector menu (requested).
 - Shape B (server): v1 = enroll via server-side CLI (no new protocol); later add
   `enroll_start/end` control frames behind the `speaker_gate` feature.
 

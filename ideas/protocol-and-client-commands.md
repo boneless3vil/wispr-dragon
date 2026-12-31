@@ -1,13 +1,13 @@
 # Shared protocol module + client-side command engine — design
 
 **Status:** proposed 2026-10-19 (architect), grounded in `test` @ `c40507c`.
-**Decided by Owner:** this is the next big work item. The server becomes a pure
+**Decided:** this is the next big work item. The server becomes a pure
 recognizer and never sends anything executable; modes, commands, "scratch
 that", spelling/numbers and macros run on the client; the `--ui` desktop path is
 retired once its parts live in the client. Backward compatibility is kept at
 every phase.
 
-## Decisions (Owner, 2026-10-19)
+## Decisions (2026-10-19)
 
 - **Product lineup — one codebase, three builds** (not separate branches):
   Windows standalone (recognizer on the Windows PC's own GPU, no Linux server),
@@ -497,7 +497,7 @@ injector (ydotool) and the floating box. Delete `process_text` / the handlers,
 - **Linux desktop users** — retiring `--ui` before a Linux client injector
   exists would strand them (hence P9's prerequisites).
 
-**Open questions for Owner** — all answered 2026-10-19 (see **Decisions** at the
+**Open questions** — all answered 2026-10-19 (see **Decisions** at the
 top); kept for the reasoning.
 
 1. **Dragon "Normal mode":** should built-in editing commands and macros fire

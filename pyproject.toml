@@ -8,7 +8,7 @@ dynamic = ["version"]  # single source: wispr_dragon/__init__.py
 description = "Local speech recognition with Dragon NaturallySpeaking-like features"
 readme = "README.md"
 license = {text = "Apache-2.0"}
-authors = [{name = "boneless3vil", email = "boneless3vil@users.noreply.github.com"}]
+authors = [{name = "boneless3vil"}]
 requires-python = ">=3.11"
 # Base = what every role (client, server, desktop app) imports. The speech
 # engine lives in the `server`/`gui` extras so a Windows client install doesn't

@@ -35,7 +35,7 @@ contrib hook is what bundles PortAudio).
 ## Update the installed app (one step)
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\user\wispr_dragon\packaging\update_client.ps1"
+pwsh -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\<you>\wispr_dragon\packaging\update_client.ps1"
 ```
 
 This builds from the current checkout, checks that the new build starts, closes
@@ -52,7 +52,7 @@ aren't going over the `\\wsl.localhost` UNC mount.
 
 ```powershell
 $py    = "$HOME\.venvs\wispr_dragon\Scripts\python.exe"
-$spec  = "\\wsl.localhost\Ubuntu\home\user\wispr_dragon\packaging\wispr_dragon_client.spec"
+$spec  = "\\wsl.localhost\Ubuntu\home\<you>\wispr_dragon\packaging\wispr_dragon_client.spec"
 $build = "$HOME\wd_build"
 & $py -m PyInstaller --noconfirm --workpath "$build\build" --distpath "$build\dist" $spec
 ```
@@ -106,7 +106,7 @@ Wraps the onedir bundle into a single per-user installer. Requires Inno Setup 6
 
 ```powershell
 $iscc = "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
-$iss  = "\\wsl.localhost\Ubuntu\home\user\wispr_dragon\packaging\wispr_dragon_client.iss"
+$iss  = "\\wsl.localhost\Ubuntu\home\<you>\wispr_dragon\packaging\wispr_dragon_client.iss"
 & $iscc /O"$HOME\wd_build" /DSourceDir="$HOME\wd_build\dist\WisprDragonClient" /DMyAppVersion=1.0.0 $iss
 ```
 

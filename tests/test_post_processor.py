@@ -243,7 +243,7 @@ def test_caps_on_span_keeps_inner_capitals(processor):
 
 
 def test_exact_and_fuzzy_passes_do_not_double_apply(tmp_path):
-    # "rob" -> "Rob Goodwin" must not then fuzzy-match its own "Owner" again.
+    # "rob" -> "Rob Goodwin" must not then fuzzy-match its own "Rob" again.
     pp = _pp(tmp_path)
     pp.dictionary.add_correction("rob", "Rob Goodwin", count=3)
     assert pp.process("rob called", apply_formatting=False) == "Rob Goodwin called"
@@ -253,9 +253,9 @@ def test_fence_survives_non_ascii_whitespace_in_values(tmp_path):
     pp = _pp(tmp_path)
     # The NBSP inside the first fix must not let the fuzzy pass reach "Goodwin".
     # (Lowercase second value so vocabulary re-casing stays out of the way.)
-    pp.dictionary.add_correction("rob", "Owner Goodwin", count=3)
+    pp.dictionary.add_correction("rob", "Rob Goodwin", count=3)
     pp.dictionary.add_correction("goodwin", "good win", count=3)
-    assert pp.process("rob called", apply_formatting=False) == "Owner Goodwin called"
+    assert pp.process("rob called", apply_formatting=False) == "Rob Goodwin called"
 
 
 def test_standalone_line_breaks_survive(tmp_path):

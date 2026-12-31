@@ -4,7 +4,7 @@
 with #3 (server settings app + live reload) and #4 (per-device keys + TLS). Extends
 `protocol-and-client-commands.md`, which listed multi-client as a non-goal.
 
-**Decisions recorded (Owner, 2026-11-30):** build multi-client now; settings fall into three
+**Decisions recorded (2026-11-30):** build multi-client now; settings fall into three
 tiers — live / model reload / restart-only. Assumed for now (unconfirmed): one user on several
 devices → one shared vocabulary.
 
@@ -26,7 +26,7 @@ devices → one shared vocabulary.
   (`_reconnect_count` resets only on `ready`); 4001 → stop for good. Clients send audio only
   while the hotkey is active, so an idle session costs nothing.
 - **`Config.save()` writes every field**, so changing a default doesn't reach existing installs:
-  the WSL dev config pins `max_connections: 1`; the production server (192.168.1.10) has `2`.
+  the WSL dev config pins `max_connections: 1`; the production server has `2`.
 
 ## 1. Session abstraction
 **Recommend:** new `server/session.py` with a `Session` owning all per-connection state; the
@@ -75,7 +75,7 @@ class Session:
   off to 32 s, wrong UI); evict-oldest (with a shared key two live clients evict each other every
   8 s — a slow storm).
 - **Migration:** release note + startup INFO when the value is 1 ("max_connections=1: a second
-  device will be refused (4000)"). **Open for Owner:** put `max_connections` in the **live** tier
+  device will be refused (4000)"). **Open question:** put `max_connections` in the **live** tier
   (affects new connections only; lowering never kicks anyone)?
 
 ## 3. GPU-queue fairness
@@ -140,7 +140,7 @@ Identity attaches to the Session at creation and is immutable; the capacity chec
 (#4 can reserve an admin slot). Revocation: `registry.close_where(lambda s:
 s.identity.device_id == d, 4001, "revoked")` (4001 already stops retries). bcrypt (~100–300 ms)
 must run in a small dedicated auth pool, never on the loop or engine executor; use a key-id
-prefix token so each attempt costs one verify. Open for #4: keys are restart-only per Owner, but
+prefix token so each attempt costs one verify. Open for #4: keys are restart-only by decision, but
 per-device revocation likely needs to be live. Voiceprint's `active_profile` can later key off
 `identity`.
 

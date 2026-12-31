@@ -1,6 +1,6 @@
 # "Select that" / "Select <phrase>"
 
-Requested by Owner, 2026-12-31.
+Requested 2026-12-31.
 
 ## Problem
 
