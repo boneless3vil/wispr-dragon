@@ -14,6 +14,7 @@ ships. The client bundle contains no ML stack, so it stays ~120 MB.
 | `client_entry.py` | Frozen entry point. PyInstaller needs a real script, and the package's `__main__.py` uses a relative import that only works under `python -m`; this shim imports `wispr_dragon.client.app:main` absolutely. |
 | `wispr_dragon_client.spec` | PyInstaller onedir spec. Bundles the tray icon artwork (`wispr_dragon/assets/*.png`), names the Win32 pynput backends and the lazily imported dialogs, and excludes the server/ML stack, the desktop UI (`wispr_dragon.ui`) and unused Qt modules. sounddevice's PortAudio DLL is picked up by pyinstaller-hooks-contrib's hook. |
 | `wispr_dragon_client.iss` | Inno Setup script that wraps the onedir output into a per-user double-click installer (Start-Menu shortcut + uninstaller, optional desktop icon). |
+| `update_client.ps1` | Rebuilds the client and updates the copy installed on this PC, in one step. |
 
 ## Prerequisites (Windows)
 
@@ -30,6 +31,17 @@ which pulls websockets (12.x), pynput (>= 1.8, for the injected-key filter),
 PyQt6, qasync and pystray/Pillow, plus the core sounddevice + numpy.
 PyInstaller 6.x with a current `pyinstaller-hooks-contrib` is required (the
 contrib hook is what bundles PortAudio).
+
+## Update the installed app (one step)
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\user\wispr_dragon\packaging\update_client.ps1"
+```
+
+This builds from the current checkout, checks that the new build starts, closes
+a running client, swaps the new version into `%LOCALAPPDATA%\Programs\WisprDragon`
+and reopens the client if it was running (`-Start` opens it regardless). The
+replaced version stays in `WisprDragon.previous`. Settings are not touched.
 
 ## Build
 
