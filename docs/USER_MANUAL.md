@@ -291,8 +291,8 @@ Say **"correct that"** (or "correct this") right after a phrase to fix it.
 - **Windows client:** a dialog shows what was heard plus alternates and a
   freehand field. Choose or type the fix and click **Apply** — the client
   backspaces the previously injected text and retypes the correction, then
-  teaches the fix to the server. The corrected word joins your vocabulary
-  (biasing recognition toward it) right away; the *rewrite* itself applies
+  teaches the fix to the server. Names and terms you corrected (not
+  whole sentences) join your vocabulary right away, biasing recognition toward them; the *rewrite* itself applies
   automatically once you've made the same correction
   `correction.auto_apply_threshold` times (default 3). Tick **Always apply** to
   make it automatic immediately.
@@ -484,7 +484,7 @@ devices.
 | `hotkey` | Key name — see §3 (`ctrl_r`, `numpad_plus`, `<97>`…) |
 | `allow_injected_hotkey` | Optional, default `false`: software-generated presses of the hotkey (VoiceAttack, Stream Deck, AutoHotkey, foot-pedal software) are ignored so the client's own Ctrl+V can't toggle the mic. Set `true` if you trigger the hotkey from such a tool |
 | `inject_method` | `paste` (default) or `sendinput` |
-| `paste_settle_ms` | Optional, default `250` (max `2000`): how long after Ctrl+V your previous clipboard is restored. Raise it if a slow app (Word, Teams, VS Code) pastes your *old* clipboard instead of the dictation. Dictation is kept out of Win+V history and cloud clipboard sync |
+| `paste_settle_ms` | Optional, default `1500` (max `2000`): how long after Ctrl+V your previous clipboard is restored. Raise it if a slow app (Word, Teams, VS Code) pastes your *old* clipboard instead of the dictation. Dictation is kept out of Win+V history and cloud clipboard sync |
 
 Everything here except `sample_rate` (which must match the server) can be
 changed from **Settings…**; editing the file by hand still works, and keys the

@@ -3,7 +3,9 @@
 import json
 import logging
 import os
+import re
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
 
@@ -21,6 +23,47 @@ MAX_PROMPT_WORDS = 10
 # commands like "quote ... end quote" (kept in 10 of 18 test clips; 18 of 18
 # with the words listed here).
 PROMPT_COMMAND_WORDS = ("quote", "end quote")
+
+
+# Longest phrase that counts as a name or term rather than a sentence.
+_MAX_TERM_WORDS = 4
+
+
+def _is_term(phrase: str) -> bool:
+    """A name or term, as opposed to a sentence that got into the vocabulary."""
+    words = phrase.split()
+    if len(words) <= 1:
+        return bool(words)
+    return len(words) <= _MAX_TERM_WORDS and not re.search(r"[.!?][\"')]*$", phrase)
+
+
+def terms_to_learn(wrong: str, correct: str) -> list[str]:
+    """The names and terms a correction introduced.
+
+    Only the words that changed, and only if they carry a capital or a digit:
+    ordinary words need no hint. Whole sentences must never become vocabulary —
+    in Whisper's prompt they make it invent text after short dictation.
+    """
+    def bare(text: str) -> list[str]:
+        words = (re.sub(r"^\W+|\W+$", "", w) for w in text.split())
+        return [w for w in words if w]
+
+    old, new = bare(wrong), bare(correct)
+    if not new:
+        return []
+    # A sentence's first word is capitalized anyway, so that alone means nothing.
+    is_sentence = len(new) > _MAX_TERM_WORDS or not _is_term(correct)
+    first = new[0]
+    if is_sentence and first[1:] == first[1:].lower():
+        new[0] = first.lower()
+    if old and old[0].lower() == new[0].lower():
+        old[0] = new[0]
+    terms = []
+    for tag, _i1, _i2, j1, j2 in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+        term = " ".join(new[j1:j2])
+        if tag in ("replace", "insert") and _is_term(term) and re.search(r"[A-Z0-9]", term):
+            terms.append(term)
+    return terms
 
 
 class UserDictionary:
@@ -98,8 +141,8 @@ class UserDictionary:
         wrong_lower = wrong.lower().strip()
         correct = correct.strip()
 
-        if correct.lower() not in [w.lower() for w in self.custom_words]:
-            self.custom_words.append(correct)
+        known = {w.lower() for w in self.custom_words}
+        self.custom_words += [t for t in terms_to_learn(wrong, correct) if t.lower() not in known]
 
         if wrong_lower in self.corrections:
             entry = self.corrections[wrong_lower]
@@ -176,7 +219,9 @@ class UserDictionary:
         # Keep the newest — words are appended as they're learned, so the
         # head of the list is the oldest.
         limit = min(max_words, MAX_PROMPT_WORDS)
-        if limit <= 0 or not self.custom_words:
+        # Earlier versions learned whole corrected sentences; leave those out.
+        terms = [w for w in self.custom_words if _is_term(w)]
+        if limit <= 0 or not terms:
             return ""
-        words = self.custom_words[-limit:]
+        words = terms[-limit:]
         return "The following names and terms may appear: " + ", ".join((*PROMPT_COMMAND_WORDS, *words)) + "."

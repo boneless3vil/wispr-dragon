@@ -1,11 +1,41 @@
 """faster-whisper (CTranslate2) transcription backend."""
 
 import logging
+import re
+
 import numpy as np
 
 from .base import TranscriptionEngine, TranscriptionResult, TranscriptionSegment
 
 logger = logging.getLogger(__name__)
+
+
+# An invented ending: its first word is a wild guess and the rest is crammed into
+# no time at all, e.g. Thank(p=0.02) you(0 s) very(0 s) much. A real "Thank you"
+# measures p > 0.95 with normal durations.
+_TAIL_MAX_PROBABILITY = 0.25
+_TAIL_CRAMMED_S = 0.05
+_TAIL_MAX_WORDS = 15
+_TAIL_SIGN_OFF = re.compile(
+    r"(thank you|thanks for|see you|bye|have a (great|good|nice)|we'll be right back)\b|you\W*$",
+    re.IGNORECASE)
+
+
+def _invented_tail_start(words: list[dict]) -> int:
+    """Index of the first word of an invented ending, or ``len(words)``.
+
+    Never 0: an ending follows something, and badly heard speech looks alike.
+    """
+    for i in range(max(1, len(words) - _TAIL_MAX_WORDS), len(words)):
+        if words[i]["probability"] >= _TAIL_MAX_PROBABILITY:
+            continue
+        if _TAIL_SIGN_OFF.match("".join(w["word"] for w in words[i:]).strip()):
+            return i
+        rest = words[i + 1:] or words[i:]
+        crammed = sum(w["end"] - w["start"] < _TAIL_CRAMMED_S for w in rest)
+        if crammed * 2 >= len(rest):
+            return i
+    return len(words)
 
 
 class FasterWhisperEngine(TranscriptionEngine):
@@ -89,7 +119,6 @@ class FasterWhisperEngine(TranscriptionEngine):
         )
 
         segments = []
-        full_text_parts = []
         for seg in segments_gen:
             words = []
             if seg.words:
@@ -105,14 +134,35 @@ class FasterWhisperEngine(TranscriptionEngine):
                 words=words,
             )
             segments.append(segment)
-            full_text_parts.append(seg.text.strip())
+        segments = self._drop_invented_tail(segments)
 
         return TranscriptionResult(
-            text=" ".join(full_text_parts),
+            text=" ".join(s.text for s in segments),
             segments=segments,
             language=info.language,
             duration=info.duration,
         )
+
+    @staticmethod
+    def _drop_invented_tail(segments: list) -> list:
+        """Remove text Whisper made up after the speech ended."""
+        words = [w for s in segments for w in s.words]
+        cut = _invented_tail_start(words)
+        if cut == len(words):
+            return segments
+        logger.debug("Dropped %d invented word(s) at the end", len(words) - cut)
+        kept = []
+        for segment in segments:
+            n = len(segment.words)
+            if cut < n:
+                segment.words = segment.words[:max(cut, 0)]
+                segment.text = "".join(w["word"] for w in segment.words).strip()
+                if segment.words:
+                    segment.end = segment.words[-1]["end"]
+            if segment.text:
+                kept.append(segment)
+            cut -= n
+        return kept
 
     def _detect_device(self) -> str:
         try:
