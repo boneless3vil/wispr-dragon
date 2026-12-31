@@ -40,6 +40,7 @@ pwsh -ExecutionPolicy Bypass -File "\\wsl.localhost\Ubuntu\home\user\wispr_drago
 
 This builds from the current checkout, checks that the new build starts, closes
 a running client, swaps the new version into `%LOCALAPPDATA%\Programs\WisprDragon`
+creates its Start menu entry,
 and reopens the client if it was running (`-Start` opens it regardless). The
 replaced version stays in `WisprDragon.previous`. Settings are not touched.
 
@@ -141,8 +142,8 @@ reports it to clients. The package is not published to PyPI.
   or a missing microphone are shown as tray notifications. For a debugging
   build with a console, set `console=True` in the spec's `EXE(...)`.
 - **Icon**: the tray uses the bundled `wispr_dragon/assets/mic_on.png` /
-  `mic_off.png` (falling back to Qt's play/pause pixmaps only if they are
-  missing). The `.exe` itself still has no icon — add `icon='path\\to\\app.ico'`
-  to `EXE(...)` once an `.ico` exists.
+  `mic_off.png`. The `.exe`, installer and Start menu entry use
+  `packaging/wispr_dragon.ico` (the same microphone, white on red so it shows
+  on light and dark menus).
 - **Console encoding**: `--list-devices` may show `?`/garbled `®`/`—` in older
   consoles — a cp1252 code-page artifact in print output, not a build problem.

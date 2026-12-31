@@ -70,6 +70,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="WisprDragonClient",
+    icon=os.path.join(SPECPATH, "wispr_dragon.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

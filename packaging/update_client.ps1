@@ -5,7 +5,8 @@
 .DESCRIPTION
     Builds with PyInstaller, checks that the new build starts, then swaps it into
     %LOCALAPPDATA%\Programs\WisprDragon, where the shortcuts point. The version it
-    replaces is kept in WisprDragon.previous next to it. If the swap fails, the
+    replaces is kept in WisprDragon.previous next to it. A Start menu entry is
+    created (or refreshed), the same one the installer makes. If the swap fails, the
     old version is put back. Settings and logs (%LOCALAPPDATA%\WisprDragon) are
     not touched.
 
@@ -17,6 +18,7 @@ param(
     [string]$Python = "$env:USERPROFILE\.venvs\wispr_dragon\Scripts\python.exe",
     [string]$InstallDir = "$env:LOCALAPPDATA\Programs\WisprDragon",
     [string]$WorkDir = "$env:USERPROFILE\wd_build",
+    [string]$StartMenuDir = (Join-Path ([Environment]::GetFolderPath('Programs')) 'Wispr Dragon'),
     # Start the client afterwards even if it wasn't running before.
     [switch]$Start
 )
@@ -72,6 +74,14 @@ try {
     if ($hadOld) { Move-Item $previous $InstallDir }
     throw
 }
+
+New-Item -ItemType Directory -Force $StartMenuDir | Out-Null
+$shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut(
+    (Join-Path $StartMenuDir 'Wispr Dragon Client.lnk'))
+$shortcut.TargetPath = $exe
+$shortcut.WorkingDirectory = $InstallDir
+$shortcut.IconLocation = "$exe,0"
+$shortcut.Save()
 
 if ($running -or $Start) { Start-Process $exe -WorkingDirectory $InstallDir }
 $version = & $Python -c 'import wispr_dragon; print(wispr_dragon.__version__)'
