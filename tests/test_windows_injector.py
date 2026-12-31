@@ -142,15 +142,16 @@ def test_clipboard_text_uses_crlf():
 
 # --- paste settle delay -----------------------------------------------------
 
-def test_paste_settle_defaults_to_250ms():
-    assert DEFAULT_PASTE_SETTLE_MS == 250
-    assert WindowsTextInjector().paste_settle_s == 0.25
+def test_paste_settle_default_suits_slow_web_pages():
+    """250 ms made YouTube's search box paste the old clipboard instead."""
+    assert DEFAULT_PASTE_SETTLE_MS == 1500
+    assert WindowsTextInjector().paste_settle_s == 1.5
 
 
 def test_paste_settle_is_configurable_and_validated():
     assert WindowsTextInjector(paste_settle_ms=400).paste_settle_s == 0.4
     assert WindowsTextInjector(paste_settle_ms="300").paste_settle_s == 0.3
-    assert WindowsTextInjector(paste_settle_ms="junk").paste_settle_s == 0.25
+    assert WindowsTextInjector(paste_settle_ms="junk").paste_settle_s == 1.5
     assert WindowsTextInjector(paste_settle_ms=-5).paste_settle_s == 0.0
     assert WindowsTextInjector(paste_settle_ms=10**9).paste_settle_s == 2.0
 
@@ -271,6 +272,20 @@ def test_restore_is_scheduled_not_blocking():
     assert [d for d, _ in sched.calls] == [0.25]
     sched.fire_pending()
     assert cb.text == "previous"
+
+
+def test_correction_waits_longer_for_the_queued_backspaces():
+    """The page handles every Backspace before the paste; restoring the
+    clipboard meanwhile made it paste the user's old clipboard."""
+    sched = _FakeScheduler()
+    inj = WindowsTextInjector(scheduler=sched)
+    _FakeClipboard(inj)
+    inj.available = True
+    inj.paste_settle_s = 1.5
+    inj.inject("hello ")
+    inj.replace_last(50, "fixed ")
+    inj.replace_last(5000, "fixed ")
+    assert [delay for delay, _ in sched.calls] == pytest.approx([1.5, 2.5, 5.5])
 
 
 def test_back_to_back_pastes_restore_the_original_clipboard():

@@ -40,9 +40,16 @@ _GMEM_MOVEABLE = 0x0002
 # Restore the prior clipboard this long after Ctrl+V, giving the target app time
 # to read the paste before we put the old contents back. 120 ms proved too short
 # for Office / Electron apps (they read the clipboard late and pasted the
-# *restored* text). Override per machine with the client config key
-# ``paste_settle_ms``.
-DEFAULT_PASTE_SETTLE_MS = 250
+# *restored* text), and 250 ms for web pages that work on every keystroke, like
+# YouTube's search box. A copy the user makes in the meantime is detected and
+# kept; the only cost is that a manual Ctrl+V within the delay pastes the
+# dictation. Override per machine with the client config
+# key ``paste_settle_ms``.
+DEFAULT_PASTE_SETTLE_MS = 1500
+# "Correct that" queues Backspaces ahead of the paste, and a busy page handles
+# them one at a time; wait this much longer for each (up to the cap).
+_SETTLE_PER_BACKSPACE_S = 0.02
+_MAX_BACKSPACE_SETTLE_S = 4.0
 _MAX_PASTE_SETTLE_MS = 2000
 # Registered clipboard formats that keep dictation (often sensitive, and only on
 # the clipboard as a delivery mechanism) out of Win+V clipboard history and out
@@ -319,7 +326,8 @@ class WindowsTextInjector:
             return True
         if self.method == "sendinput":
             return self._send(_text_to_inputs(new_text))
-        return self._paste(new_text)
+        return self._paste(new_text, extra_settle_s=min(
+            old_len * _SETTLE_PER_BACKSPACE_S, _MAX_BACKSPACE_SETTLE_S))
 
     def set_method(self, method: str) -> str:
         """Select the injection method; unknown values fall back to ``paste``.
@@ -334,7 +342,7 @@ class WindowsTextInjector:
 
     # --- clipboard paste --------------------------------------------------
 
-    def _paste(self, text: str) -> bool:
+    def _paste(self, text: str, extra_settle_s: float = 0.0) -> bool:
         """Set the clipboard to ``text``, send Ctrl+V, then restore the clipboard.
 
         Deliberately does NOT fall back to per-character SendInput. On systems
@@ -344,7 +352,8 @@ class WindowsTextInjector:
         with ``method="sendinput"``.
 
         Setting the clipboard and the Ctrl+V are synchronous; the restore is
-        scheduled ``paste_settle_s`` later via ``scheduler`` so the caller's
+        scheduled ``paste_settle_s`` (plus ``extra_settle_s``, for keystrokes the
+        target must work through first) later via ``scheduler`` so the caller's
         event loop isn't blocked meanwhile.
 
         Only text clipboard contents are saved/restored; images, files and rich
@@ -373,19 +382,19 @@ class WindowsTextInjector:
         self._owned_saved = saved
         ok = self._send(_ctrl_v_inputs())
         # Let the target consume the paste before restoring the prior clipboard.
-        self._schedule_restore()
+        self._schedule_restore(self.paste_settle_s + extra_settle_s)
         return ok
 
-    def _schedule_restore(self) -> None:
+    def _schedule_restore(self, delay_s: float) -> None:
         handle = None
         if self.scheduler is not None:
             try:
-                handle = self.scheduler(self.paste_settle_s, self._restore_clipboard)
+                handle = self.scheduler(delay_s, self._restore_clipboard)
             except Exception as e:
                 logger.debug("Restore scheduler failed (%s); restoring inline", e)
                 handle = None
         if handle is None:
-            time.sleep(self.paste_settle_s)
+            time.sleep(delay_s)
             self._restore_clipboard()
         else:
             self._restore_handle = handle
