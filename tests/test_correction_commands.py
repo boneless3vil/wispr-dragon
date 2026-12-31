@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from wispr_dragon.client.correction_commands import (
     is_correct_trigger,
     parse_selection,
@@ -48,3 +50,24 @@ def test_freehand_returns_none():
     assert parse_selection("hello world") is None
     assert parse_selection("choose elephant") is None
     assert parse_selection("") is None
+
+
+@pytest.mark.parametrize("text", [
+    "Correct, that.", "Correct. That.", "Correct that...", "Correct... that!", "correct - this",
+])
+def test_trigger_survives_punctuation_from_a_pause(text):
+    """Whisper writes a pause as punctuation; the command was typed instead."""
+    assert is_correct_trigger(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "Correct, that is right.", "Yes, correct that.", "Correct. That works for me.", "Correct.",
+])
+def test_ordinary_sentences_are_not_the_trigger(text):
+    assert is_correct_trigger(text) is False
+
+
+def test_selection_survives_punctuation_from_a_pause():
+    assert parse_selection("Choose, two.") == {"action": "choose", "index": 2}
+    assert parse_selection("Never, mind.") == {"action": "cancel"}
+    assert parse_selection("San Lorenzo Drive.") is None
