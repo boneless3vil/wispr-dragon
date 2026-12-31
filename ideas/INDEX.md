@@ -60,6 +60,7 @@ Identity-defining features. Several are stubs or absent.
 - [dragonbar-system-tray](03-dragon-parity/dragonbar-system-tray.md) — **DEEP**. No tray code exists. The mic-state indicator + quick mode switch lives here.
 - [dictation-box](03-dragon-parity/dictation-box.md) — **DEEP**. Referenced in CLAUDE.md as `ui/dictation_box.py` but file is missing. Floating buffer for apps that don't accept direct injection.
 - [spoken-alternates-correct-that](03-dragon-parity/spoken-alternates-correct-that.md) — **DEEP**. n-best from the engine + "Correct that" + numbered selection. The single most-loved Dragon feature.
+- [select-that](03-dragon-parity/select-that.md) — "Select that" / "select <phrase>", then correct just that word or phrase.
 - [mic-state-model](03-dragon-parity/mic-state-model.md) — Off / standby / hot state machine with one source of truth, surfaced in tray, UI, and hotkeys.
 - [command-vocabulary-browser](03-dragon-parity/command-vocabulary-browser.md) — UI for `commands.yaml` + user dictionary. Currently you edit YAML by hand.
 - [modes-spelling-numbers](03-dragon-parity/modes-spelling-numbers.md) — Add spelling mode and numbers mode alongside the existing command/dictation split.
