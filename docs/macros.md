@@ -16,7 +16,7 @@ macros:
 
   - trigger: "type email"
     action: text
-    content: "you@example.com"
+    content: "username@example.com"
 
   - trigger: "next tab"
     action: keystroke
