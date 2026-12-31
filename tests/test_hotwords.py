@@ -53,3 +53,10 @@ def test_engine_guards_against_text_invented_after_speech():
     kwargs = engine._model.transcribe.call_args.kwargs
     assert kwargs["hallucination_silence_threshold"] == 0.5
     assert kwargs["word_timestamps"] is True  # the guard does nothing without it
+
+
+def test_prompt_keeps_spoken_quote_commands(dictionary):
+    """Without them in the prompt, Whisper drops "quote ... end quote"."""
+    assert HotwordManager(dictionary).get_initial_prompt() == ""  # nothing learned
+    dictionary.add_custom_word("Grafana")
+    assert "quote, end quote, Grafana" in HotwordManager(dictionary).get_initial_prompt()

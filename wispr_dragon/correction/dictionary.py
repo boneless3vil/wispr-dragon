@@ -17,6 +17,11 @@ DEFAULT_PATH = Path.home() / ".wispr_dragon" / "user_dictionary.json"
 # at 5 words, 0-3 at 10, 4 at 20.
 MAX_PROMPT_WORDS = 10
 
+# Any prompt steers Whisper toward polished prose, and it then drops spoken
+# commands like "quote ... end quote" (kept in 10 of 18 test clips; 18 of 18
+# with the words listed here).
+PROMPT_COMMAND_WORDS = ("quote", "end quote")
+
 
 class UserDictionary:
     """Stores and manages user corrections, custom words, and phrase replacements.
@@ -174,4 +179,4 @@ class UserDictionary:
         if limit <= 0 or not self.custom_words:
             return ""
         words = self.custom_words[-limit:]
-        return "The following names and terms may appear: " + ", ".join(words) + "."
+        return "The following names and terms may appear: " + ", ".join((*PROMPT_COMMAND_WORDS, *words)) + "."

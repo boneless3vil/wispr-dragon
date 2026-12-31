@@ -184,8 +184,8 @@ the server):
 |---|---|---|---|---|
 | "period" / "full stop" | `.` | | "open paren" | `(` |
 | "comma" | `,` | | "close paren" | `)` |
-| "question mark" | `?` | | "open quote" | `"` |
-| "exclamation point/mark" | `!` | | "close quote" | `"` |
+| "question mark" | `?` | | "quote" / "open quote" | `"` |
+| "exclamation point/mark" | `!` | | "end quote" / "close quote" / "unquote" | `"` |
 | "colon" | `:` | | "hyphen" | `-` |
 | "semicolon" | `;` | | "dash" | ` -- ` |
 | "new line" | line break | | "ellipsis" | `…` (`...`) |

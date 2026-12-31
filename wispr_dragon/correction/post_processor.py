@@ -29,8 +29,6 @@ FORMATTING_RULES = {
     "question mark": "?",
     "colon": ":",
     "semicolon": ";",
-    "open quote": '"',
-    "close quote": '"',
     "open paren": "(",
     "close paren": ")",
     "open parenthesis": "(",
@@ -53,6 +51,53 @@ NEWLINE_RULES = (
     ("new paragraph", "\n\n"),
     ("new line", "\n"),
 )
+
+
+# Spoken quotation marks: "quote ... end quote" (or "unquote"), "open quote ...
+# close quote". A bare "quote" is ordinary prose ("a quote for the kitchen"), so
+# it only counts when a closing command follows. The text in between may not
+# hold another opener, so the nearest one wins.
+_QUOTE_OPEN = r"(?:(?:open|begin|start) quotes?|(?<!\ba )(?<!\bthe )quote)"
+_QUOTE_CLOSE = r"(?:(?:close|end) quotes?|unquote)"
+_QUOTED_SPAN = re.compile(
+    rf"\b({_QUOTE_OPEN})\b[,.;:!?]*\s+(?=\w|[\"'(])"
+    rf"((?:(?!\b{_QUOTE_OPEN}\b|\b{_QUOTE_CLOSE}\b).)+?)"
+    rf"\s*\b{_QUOTE_CLOSE}\b([,.;:!?]?)(\s*$)?",
+    re.IGNORECASE | re.DOTALL)
+# One half on its own: the quotation spans several presses of the hotkey.
+_LONE_OPEN = re.compile(r"\b(?:open|begin|start) quotes?\b[,.;:!?]*[ \t]*", re.IGNORECASE)
+_LONE_CLOSE = re.compile(
+    r"([,.;:!?]?)[ \t]*\b(?:close|end) quotes?\b([,.;:!?]?)", re.IGNORECASE)
+
+
+def _close_quote(body: str, after: str, at_end: bool) -> str:
+    """``body`` plus the closing mark, with one punctuation mark between them.
+
+    Whisper punctuates the pauses around the command ("this, end quote."), so
+    both sides can carry a mark. A comma or period goes inside the quotation
+    marks (US style); anything else said after them stays outside.
+    """
+    inner = body[-1:] if body[-1:] in ".,;:!?" and not body.endswith("...") else ""
+    if inner:
+        body = body[:-1]
+    if inner == "," and (at_end or after):
+        inner = ""  # only the pause before "end quote"
+    if after and after in ",.":
+        return body + (inner or after) + '"'
+    return body + inner + '"' + after
+
+
+def _apply_quotes(text: str) -> str:
+    """Turn spoken quote commands into quotation marks."""
+    def span(m: re.Match) -> str:
+        opener, body, after, end = m.groups()
+        if opener[0].isupper():  # started the sentence, so its text does now
+            body = body[0].upper() + body[1:]
+        return '"' + _close_quote(body, after, end is not None) + (end or "")
+
+    text = _QUOTED_SPAN.sub(span, text)
+    text = _LONE_OPEN.sub('"', text)
+    return _LONE_CLOSE.sub(lambda m: _close_quote(m.group(1), m.group(2), False), text)
 
 
 def _keyed_pattern(keys) -> "re.Pattern | None":
@@ -228,6 +273,8 @@ class PostProcessor:
         # natural pauses, so the spoken mark collides with the model's own —
         # producing ",," or ".," ("Hello,, world.,, ..."). Keep ellipsis intact.
         text = self._collapse_adjacent_punctuation(text)
+        # After the other commands, so "question mark end quote" is "?" by now.
+        text = _apply_quotes(text)
         # Capitalize first word after sentence-ending punctuation
         text = re.sub(r"([.!?]\s+)(\w)", lambda m: m.group(1) + m.group(2).upper(), text)
         return text
