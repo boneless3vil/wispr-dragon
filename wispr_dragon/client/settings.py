@@ -13,19 +13,21 @@ from typing import Optional
 
 from wispr_dragon.client.audio_devices import normalize_setting
 from wispr_dragon.client.hotkey import validate_hotkey
+from wispr_dragon.client.tls_pin import normalize_fingerprint
 
 # The config.json keys the Settings window edits. Anything else in the file
 # (sample_rate, keys from newer versions, hand-added ones) is carried through
 # a save untouched.
 EDITABLE_KEYS = (
-    "server_url", "api_key", "device", "hotkey", "mode",
+    "server_url", "api_key", "tls_fingerprint", "device", "hotkey", "mode",
     "allow_injected_hotkey", "inject_method", "paste_settle_ms",
+    "stay_in_window", "fit_to_cursor",
 )
 
 MODES = ("ptt", "toggle")
 INJECT_METHODS = ("paste", "sendinput")
 # Mirrors windows_injector (DEFAULT_PASTE_SETTLE_MS / _MAX_PASTE_SETTLE_MS).
-DEFAULT_PASTE_SETTLE_MS = 250
+DEFAULT_PASTE_SETTLE_MS = 1500
 MAX_PASTE_SETTLE_MS = 2000
 
 
@@ -93,6 +95,10 @@ def validate_settings(config: dict, platform: Optional[str] = None) -> list[str]
     ok, msg = validate_setup(config.get("server_url", ""), config.get("api_key", ""))
     if not ok:
         errors.append(msg)
+    try:
+        normalize_fingerprint(config.get("tls_fingerprint", ""))
+    except ValueError:
+        errors.append("Server fingerprint: paste the whole SHA256:… line from --print-key.")
     try:
         normalize_setting(config.get("device"))
     except ValueError:

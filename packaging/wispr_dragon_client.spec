@@ -42,6 +42,8 @@ a = Analysis(
         # Lazily imported inside app.py (_open_correction) — bundle the
         # correction dialog (it pulls in correction.alternates).
         "wispr_dragon.client.correction_dialog",
+        # Lazily imported in text_context.py (UI Automation).
+        "comtypes", "comtypes.client", "comtypes.stream",
     ],
     hookspath=[],
     hooksconfig={},

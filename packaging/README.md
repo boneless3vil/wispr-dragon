@@ -84,7 +84,7 @@ first-run setup dialog writes both). Optional keys:
 | `hotkey` | `ctrl_r` | pynput key name (`f8`, `scroll_lock`, …) or a single character. |
 | `mode` | `ptt` | `ptt` (hold to talk) or `toggle` (press to start / stop). |
 | `inject_method` | `paste` | `paste` (clipboard + Ctrl+V) or `sendinput` (per-character keystrokes). |
-| `paste_settle_ms` | `250` | How long after Ctrl+V the previous clipboard text is restored (0–2000). Raise it if Office / Electron apps paste your *old* clipboard. The wait doesn't block audio capture. |
+| `paste_settle_ms` | `1500` | How long after Ctrl+V the previous clipboard text is restored (0–2000). Raise it if Office / Electron apps paste your *old* clipboard. The wait doesn't block audio capture. |
 | `allow_injected_hotkey` | `false` | Accept hotkey presses sent by software (VoiceAttack, AutoHotkey, Stream Deck, foot-pedal drivers). Off by default so the client's own synthesized Ctrl+V can't trip a Ctrl hotkey; the log notes the first ignored software press. |
 
 Dictation pasted via the clipboard is marked to stay out of Win+V clipboard

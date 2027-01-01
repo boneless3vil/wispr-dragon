@@ -46,3 +46,13 @@ def _isolate_user_config(tmp_path_factory):
     finally:
         for name, value in originals.items():
             setattr(config_mod, name, value)
+
+
+@pytest.fixture(autouse=True)
+def _leave_the_desktop_alone(monkeypatch):
+    """On Windows, tests must not depend on the focused window or the user's
+    key store; the tests that cover those install their own stand-ins."""
+    from wispr_dragon.client import secret_store, win_focus
+
+    monkeypatch.setattr(win_focus, "foreground", lambda: None)
+    monkeypatch.setattr(secret_store, "protect", lambda secret: None)

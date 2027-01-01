@@ -83,6 +83,19 @@ To see the connection details a client needs (API key, LAN IP, port), run:
 python -m wispr_dragon --server --print-key
 ```
 
+### Encrypt the connection
+
+Without this, others on the network can read your dictation and the API key. On
+the server, once:
+
+```bash
+python -m wispr_dragon --server --enable-tls
+```
+
+Restart the server, then enter the `wss://` address and the fingerprint it
+printed in each client's Settings > Connection. Clients using the old `ws://`
+address can't connect any more.
+
 ### Start the client (Windows)
 
 ```powershell
@@ -227,6 +240,32 @@ unaffected. If pasted text ever fails to appear, the app logs an error rather
 than silently typing corrupted text — see Troubleshooting (§11).
 
 ---
+
+### Text that fits the cursor
+
+Before pasting, the client looks at a few characters on either side of the
+cursor and fits the text to them: it adds or leaves out a space, starts with a
+small letter in the middle of a sentence, and drops the full stop when the
+sentence goes on. "I", days, months, and what looks like a full name or an
+abbreviation keep their capitals; a single name at the start of a phrase
+spoken mid-sentence may lose its capital.
+
+The nearby text is used for that one paste. It isn't stored, logged or sent to
+the server. Apps that don't share their text, and password boxes, get a plain
+paste. Turn it off in Settings > Text output.
+
+### Only where you started speaking
+
+If you switch to another window before the text arrives, it isn't pasted there.
+It waits, and is pasted when you go back to the first window within two minutes.
+The tray menu's **Copy waiting dictation** puts it on the clipboard instead. Two
+browser tabs in one window count as the same window.
+
+### Terminals
+
+Line breaks are replaced by spaces when pasting into a terminal (Windows
+Terminal, PuTTY, VS Code's terminal and others), because a line break can run a
+command. Press Enter yourself.
 
 ## 5. Voice commands & modes — **(Local desktop app only)**
 
@@ -394,6 +433,7 @@ default, §3). Everything else is on the tray menu.
 | `--dictation-only` | | Disable all macros/commands |
 | `--server` | | Run as the WebSocket server |
 | `--print-key` | | Print the client connection details and exit |
+| `--enable-tls` | | Create a certificate, switch the server to encrypted connections from its next start, print the client connection details and exit |
 | `--ui` | | Launch the floating dictation box |
 | `--inject-method` | `auto`, `xdotool`, `clipboard`, `wl-clipboard`, `clip.exe`, `print` | Injection backend (local desktop; auto‑detected) |
 | `--sign-script PATH` | | Sign a Python macro script |
@@ -465,7 +505,8 @@ devices.
 
 ```json
 {
-  "server_url": "ws://localhost:8765",
+  "server_url": "wss://192.168.1.10:8765",
+  "tls_fingerprint": "SHA256:AB:CD:…",
   "api_key": "",
   "sample_rate": 16000,
   "device": null,
@@ -477,7 +518,11 @@ devices.
 
 | Key | Meaning |
 |---|---|
-| `server_url` | WebSocket URL of the server (`ws://host:8765`) |
+| `server_url` | WebSocket URL of the server: `wss://host:8765` (encrypted) or `ws://host:8765` |
+| `tls_fingerprint` | The server certificate to trust with `wss://`, as printed by `--print-key`. The client refuses any other |
+| `api_key_protected` | Windows: the API key, encrypted for your Windows account. To set a key by hand, add a plain `api_key`; the client encrypts it at the next start |
+| `fit_to_cursor` | Default `true`: fit spacing, capitals and full stops to the cursor |
+| `stay_in_window` | Default `true`: paste only into the window where you started speaking |
 | `api_key` | Must match the server's key (blank if the server has none) |
 | `device` | Microphone **name** as shown in Settings / `--list-devices` (survives USB devices being plugged in and out), or `null` for the system default. A numeric index from older configs still works and is converted to the name the next time you Save |
 | `mode` | `ptt` or `toggle` |

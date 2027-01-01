@@ -96,7 +96,8 @@ class SettingsDialog(QDialog):
         devices: PortAudio snapshot for the microphone list (None: query).
         apply: ``apply(new_config) -> ApplyResult``; None just records the
             result (see :meth:`result_config`).
-        test_connection: ``test_connection(url, key)`` -> object with ``ok``
+        test_connection: ``test_connection(url, key)``, plus the fingerprint
+            as a third argument when there is one -> object with ``ok``
             and ``message`` (or an ``(ok, message)`` tuple). Runs on a worker
             thread. None hides the button.
         on_capture_active: called with True/False around "Press a key", so the
@@ -184,6 +185,7 @@ class SettingsDialog(QDialog):
         # Live validation gates the Save button.
         self.url_input.textChanged.connect(self._revalidate)
         self.key_input.textChanged.connect(self._revalidate)
+        self.fingerprint_input.textChanged.connect(self._revalidate)
         self.device_combo.currentIndexChanged.connect(self._revalidate)
         self.hotkey_combo.currentIndexChanged.connect(self._revalidate)
         self._revalidate()
@@ -230,6 +232,9 @@ class SettingsDialog(QDialog):
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.key_input.setPlaceholderText("paste the API key")
         form.addRow("API key:", self.key_input)
+        self.fingerprint_input = QLineEdit()
+        self.fingerprint_input.setPlaceholderText("SHA256:…  (only for wss:// addresses)")
+        form.addRow("Server fingerprint:", self.fingerprint_input)
         layout.addLayout(form)
 
         self.show_key = QCheckBox("Show key")
@@ -237,6 +242,9 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.show_key)
 
         row = QHBoxLayout()
+        self.encryption_note = self._note("")
+        layout.insertWidget(layout.count() - 1, self.encryption_note)
+        self.url_input.textChanged.connect(self._update_encryption_note)
         self.test_button = QPushButton("Test connection")
         self.test_button.clicked.connect(self._start_test)
         self.test_button.setVisible(self._tester is not None)
@@ -247,6 +255,23 @@ class SettingsDialog(QDialog):
         layout.addWidget(self.test_status)
         layout.addStretch(1)
         return tab
+
+    def _update_encryption_note(self, *_args) -> None:
+        from urllib.parse import urlparse
+
+        try:
+            parsed = urlparse(self.url_input.text().strip())
+            host = parsed.hostname
+        except ValueError:
+            return
+        plain = bool(parsed.scheme == "ws" and host
+                     and host not in ("localhost", "127.0.0.1", "::1"))
+        self.encryption_note.setStyleSheet(self._css("warn"))
+        self.encryption_note.setText(
+            "This connection is not encrypted: others on the network could read your "
+            "dictation and API key. Run --enable-tls on the server, then use the "
+            "wss:// address and fingerprint it prints." if plain else "")
+        self.encryption_note.setVisible(plain)
 
     def _build_microphone_tab(self) -> QWidget:
         tab = QWidget()
@@ -322,6 +347,7 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(tab)
         self.paste_radio = self.sendinput_radio = None
         self.settle_spin = self.sendinput_warning = None
+        self.fit_check = self.stay_check = None
         if self._platform != "win32":
             layout.addWidget(self._note(
                 "Typing into other apps is only available on Windows for now. "
@@ -357,6 +383,15 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
         layout.addWidget(self._note("Raise this if a slow app (Word, Teams, VS Code) pastes "
                                "your old clipboard instead of the dictation."))
+
+        self.fit_check = QCheckBox("Fit text to the cursor (spaces, capitals, full stop)")
+        layout.addWidget(self.fit_check)
+        layout.addWidget(self._note("Looks at a few characters around the cursor, on this PC "
+                               "only. Apps that don't share their text get a plain paste."))
+        self.stay_check = QCheckBox("Only paste into the window where I started speaking")
+        layout.addWidget(self.stay_check)
+        layout.addWidget(self._note("If you switch windows, the text waits until you go back. "
+                               "You can also copy it from the tray menu."))
         layout.addStretch(1)
         return tab
 
@@ -382,6 +417,8 @@ class SettingsDialog(QDialog):
         """Show ``config`` in every widget."""
         self.url_input.setText(str(config.get("server_url", "ws://localhost:8765") or ""))
         self.key_input.setText(str(config.get("api_key", "") or ""))
+        self.fingerprint_input.setText(str(config.get("tls_fingerprint", "") or ""))
+        self._update_encryption_note()
         self._load_devices(config.get("device"))
         self._load_hotkeys(config.get("hotkey", "ctrl_r"))
         mode = config.get("mode", "ptt")
@@ -396,6 +433,8 @@ class SettingsDialog(QDialog):
             except (TypeError, ValueError):
                 settle = DEFAULT_PASTE_SETTLE_MS
             self.settle_spin.setValue(max(0, min(settle, MAX_PASTE_SETTLE_MS)))
+            self.fit_check.setChecked(bool(config.get("fit_to_cursor", True)))
+            self.stay_check.setChecked(bool(config.get("stay_in_window", True)))
             self._update_output_hint()
         self._update_hotkey_hint()
 
@@ -476,6 +515,9 @@ class SettingsDialog(QDialog):
         cfg = dict(self._config)
         cfg["server_url"] = self.url_input.text().strip()
         cfg["api_key"] = self.key_input.text().strip()
+        fingerprint = self.fingerprint_input.text().strip()
+        if fingerprint or "tls_fingerprint" in cfg:
+            cfg["tls_fingerprint"] = fingerprint
         i = self.device_combo.currentIndex()
         cfg["device"] = self._device_values[i] if 0 <= i < len(self._device_values) else None
         cfg["hotkey"] = self._current_hotkey()
@@ -486,6 +528,10 @@ class SettingsDialog(QDialog):
             settle = self.settle_spin.value()
             if "paste_settle_ms" in self._config or settle != DEFAULT_PASTE_SETTLE_MS:
                 cfg["paste_settle_ms"] = settle
+            for name, check in (("fit_to_cursor", self.fit_check),
+                                ("stay_in_window", self.stay_check)):
+                if name in cfg or not check.isChecked():  # on is the default
+                    cfg[name] = check.isChecked()
         return cfg
 
     # --- validation + save --------------------------------------------------
@@ -551,10 +597,12 @@ class SettingsDialog(QDialog):
             return
         future: concurrent.futures.Future = concurrent.futures.Future()
         tester = self._tester
+        fingerprint = self.fingerprint_input.text().strip()
 
         def work() -> None:
             try:
-                future.set_result(tester(url, key))
+                future.set_result(tester(url, key, fingerprint) if fingerprint
+                                  else tester(url, key))
             except BaseException as e:
                 future.set_exception(e)
 

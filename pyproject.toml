@@ -52,7 +52,13 @@ gui = [
 ]
 whisper-fallback = ["openai-whisper>=20240930"]
 openai-api = ["openai>=1.0"]
-server = ["faster-whisper>=1.1.0", "websockets>=12.0,<13", "torch>=2.0", "torchaudio>=2.0"]
+server = [
+    "faster-whisper>=1.1.0",
+    "websockets>=12.0,<13",
+    "torch>=2.0",
+    "torchaudio>=2.0",
+    "cryptography>=42",  # creates the server's own certificate (--enable-tls)
+]
 # CUDA-12 runtime libs for faster-whisper/CTranslate2 on NVIDIA GPUs.
 cuda = ["nvidia-cublas-cu12>=12.0", "nvidia-cudnn-cu12>=9.0,<10"]
 client = [
@@ -62,8 +68,10 @@ client = [
     "pynput>=1.8",
     "PyQt6>=6.7",
     "qasync>=0.27",
+    # Reads the text around the cursor through Windows UI Automation.
+    "comtypes>=1.4; sys_platform == 'win32'",
 ]
-dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.6", "mypy>=1.8"]
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.6", "mypy>=1.8", "cryptography>=42"]
 
 [project.urls]
 Homepage = "https://github.com/boneless3vil/wispr-dragon"

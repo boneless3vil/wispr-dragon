@@ -15,12 +15,13 @@ import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
-from wispr_dragon.client import audio_devices
+from wispr_dragon.client import audio_devices, secret_store, win_focus
 from wispr_dragon.client.audio_capture import CONTROL_HEADROOM, WindowsAudioCapture
 from wispr_dragon.client.correction_commands import is_correct_trigger, parse_selection
 from wispr_dragon.client.hotkey import Hotkey, HotkeyMode, hotkey_label, normalize_hotkey_name
 from wispr_dragon.client.settings import ApplyResult, normalize_settings, validate_settings
 from wispr_dragon.client.settings import validate_setup  # noqa: F401 - public re-export
+from wispr_dragon.client.text_context import ContextReader, Fitted, fit
 from wispr_dragon.client.websocket_client import (
     REASON_SERVER_FULL,
     ProbeResult,
@@ -61,6 +62,11 @@ _CORRECTION_IDLE_TIMEOUT_MS = 45_000
 # Pressing the hotkey while disconnected cuts the reconnect backoff short — at
 # most this often, so a stuck key or rapid presses can't hammer the server.
 _RETRY_KICK_MIN_S = 5.0
+
+# Dictation whose window lost focus waits for it to come back: how often to look,
+# and for how long it is still pasted by itself (after that: tray menu only).
+_HELD_POLL_S = 0.3
+_HELD_PASTE_S = 120.0
 
 # main()'s exit code when --no-tray hits an auth rejection (nothing to idle for).
 EXIT_AUTH_FAILED = 4
@@ -215,6 +221,7 @@ class WisprDragonClient:
         """
         self.config_path = config_path or DEFAULT_CONFIG_PATH
         self._default_path = config_path is None  # legacy fallback applies
+        self._key_in_clear = False  # the config file holds a readable API key
         self.config = self._load_config()
         self.audio_capture = None
         self.ws_client = None
@@ -247,6 +254,18 @@ class WisprDragonClient:
         # it and retype. None when there's nothing correctable.
         self._last_injection_text: Optional[str] = None
         self._last_injection_len = 0
+        # Spacing pasted around that text, kept when it is corrected.
+        self._last_injection_space = ("", " ")
+        # Text around the cursor, so dictation fits where it lands.
+        self.context_reader = ContextReader()
+        # The window each recent utterance was started in (by utterance id),
+        # and dictation waiting for its window to get focus back.
+        self._targets: dict[str, win_focus.Window] = {}
+        self._held: list[tuple[win_focus.Window, str]] = []
+        self._held_since = 0.0
+        self._held_timer = None
+        # "Server not trusted" has been reported for the current episode.
+        self._untrusted_notified = False
         # The open (non-modal) correction dialog, or None. While it is open,
         # transcripts drive the dialog instead of being typed.
         self._correction_dialog = None
@@ -304,6 +323,12 @@ class WisprDragonClient:
                     data = json.load(f)
                 if not isinstance(data, dict):
                     raise ValueError(f"expected a JSON object, got {type(data).__name__}")
+                stored = data.pop("api_key_protected", None)
+                if stored and not data.get("api_key"):
+                    # A plain api_key typed into the file wins: it is newer.
+                    data["api_key"] = secret_store.unprotect(stored) or ""
+                elif data.get("api_key"):
+                    self._key_in_clear = True
                 return data
             except Exception as e:
                 logger.error("Failed to load config %s: %s", path, e)
@@ -332,10 +357,15 @@ class WisprDragonClient:
         """
         path = self.config_path
         path.parent.mkdir(parents=True, exist_ok=True)
+        data = dict(self.config)
+        protected = secret_store.protect(data.get("api_key", ""))
+        if protected:
+            del data["api_key"]
+            data["api_key_protected"] = protected
         fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.config, f, indent=2)
+                json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, path)
@@ -361,6 +391,10 @@ class WisprDragonClient:
         """Run the client (async main loop)."""
         self._running = True
         self._loop = asyncio.get_running_loop()
+        if self._key_in_clear and sys.platform == "win32":
+            self._try_save_config()  # rewrites the API key encrypted
+        if self.inject_enabled and self.config.get("fit_to_cursor", True):
+            self.context_reader.warm_up()  # loads in the background
 
         if self.inject_enabled and not self.injector.available:
             logger.warning(
@@ -689,6 +723,7 @@ class WisprDragonClient:
         self.ws_client = WebSocketClient(
             server_url=self.config.get("server_url", "ws://localhost:8765"),
             api_key=self.config.get("api_key", ""),
+            tls_fingerprint=self.config.get("tls_fingerprint", ""),
             on_transcript=self._on_transcript,
             on_error=self._on_error,
             on_status=self._on_status,
@@ -923,12 +958,13 @@ class WisprDragonClient:
                 self.unconfigured = False
                 logger.info("Settings entered — connecting")
             return
-        before = (old.get("server_url"), old.get("api_key"))
-        after = (new.get("server_url"), new.get("api_key"))
+        keys = ("server_url", "api_key", "tls_fingerprint")
+        before, after = ([c.get(k) or "" for k in keys] for c in (old, new))
         if after != before and self.ws_client is not None:
             logger.info("Server settings changed — reconnecting")
             self.ws_client.server_url = new.get("server_url", "ws://localhost:8765")
             self.ws_client.api_key = new.get("api_key", "")
+            self.ws_client.tls_fingerprint = new.get("tls_fingerprint", "")
             self.ws_client.reconnect_now()
             # Drop the current socket; run()'s loop re-establishes it.
             if self._loop is not None:
@@ -936,7 +972,9 @@ class WisprDragonClient:
                     self.ws_client._close_socket(), self._loop
                 )
 
-    def check_connection(self, server_url: str, api_key: str) -> ProbeResult:
+    def check_connection(
+        self, server_url: str, api_key: str, tls_fingerprint: str = ""
+    ) -> ProbeResult:
         """Settings' "Test connection" (runs on a worker thread).
 
         With the settings this client is already connected with, report the
@@ -946,11 +984,14 @@ class WisprDragonClient:
         url, key = (server_url or "").strip(), (api_key or "").strip()
         ws = self.ws_client
         if (ws is not None and self._link_ready and ws.is_connected
-                and url == ws.server_url and key == ws.api_key):
+                and url == ws.server_url and key == ws.api_key
+                and tls_fingerprint == (getattr(ws, "tls_fingerprint", "") or "")):
             version = getattr(ws, "server_version", None)
             server = f" (server {version})" if version else ""
             return ProbeResult(True, f"Connected: this client is online with these "
                                      f"settings{server}.")
+        if tls_fingerprint:
+            return probe_server(url, key, tls_fingerprint=tls_fingerprint)
         return probe_server(url, key)
 
     def _set_hotkey_suspended(self, suspended: bool) -> None:
@@ -1055,6 +1096,7 @@ class WisprDragonClient:
         if active:
             if self._utterance_framing():
                 self._utterance_id = uuid.uuid4().hex
+                self._remember_target(self._utterance_id)
                 self._enqueue_control({"type": "utterance_start", "id": self._utterance_id})
             self.audio_capture.set_paused(False)
             if not self._link_up():
@@ -1139,13 +1181,114 @@ class WisprDragonClient:
             clean = sanitize_text(text)
             if not clean:
                 return
-            # Trailing space so consecutive phrases don't run together — but
-            # not after a dictated newline/tab (it would start the next line
-            # with a stray space).
-            payload = clean if clean[-1].isspace() else clean + " "
-            if self.injector.inject(payload):
-                self._last_injection_text = clean
-                self._last_injection_len = len(payload)
+            target = self._targets.get(getattr(self.ws_client, "transcript_id", None) or "")
+            self._deliver(target, clean)
+
+    # --- where dictation goes ---------------------------------------------
+
+    def _remember_target(self, utterance_id: str) -> None:
+        """Note the window this utterance is being spoken into."""
+        if not self.inject_enabled:
+            return
+        window = win_focus.foreground()
+        if window is None:
+            return
+        if self.config.get("fit_to_cursor", True):
+            self.context_reader.warm_up()
+        self._targets[utterance_id] = window
+        while len(self._targets) > 16:
+            del self._targets[next(iter(self._targets))]
+
+    def _deliver(self, target: Optional[win_focus.Window], text: str) -> None:
+        """Paste ``text``, or hold it if its window no longer has focus."""
+        window = win_focus.foreground()
+        if target is not None and self.config.get("stay_in_window", True):
+            if window is None or window.hwnd != target.hwnd:
+                self._hold(target, text)
+                return
+            self._paste_held(window)  # anything still waiting comes first
+        self._insert(window, text)
+
+    def _insert(self, window: Optional[win_focus.Window], text: str) -> bool:
+        """Paste ``text`` at the cursor of the focused ``window``."""
+        context = None
+        terminal = window is not None and window.is_terminal
+        if window is not None and not terminal and (
+                self.config.get("fit_to_cursor", True) or "\n" in text):
+            context = self.context_reader.read()
+            terminal = context is not None and context.terminal
+        if terminal:
+            # A pasted line break can run a command: never send one.
+            one_line = " ".join(text.split())
+            if "\n" in text:
+                logger.info("Removed line breaks before pasting into a terminal")
+                self._notify(
+                    "Line breaks removed",
+                    "Wispr Dragon doesn't paste line breaks into a terminal, because they "
+                    "can run a command. Press Enter yourself when you're ready.",
+                )
+            if not one_line:
+                return False
+            fitted = Fitted(one_line, trail=" ")
+        else:
+            fitted = fit(text, context if self.config.get("fit_to_cursor", True) else None)
+        if not self.injector.inject(fitted.payload):
+            return False
+        self._last_injection_text = fitted.text
+        self._last_injection_len = len(fitted.payload)
+        self._last_injection_space = (fitted.lead, fitted.trail)
+        return True
+
+    def _hold(self, target: win_focus.Window, text: str) -> None:
+        logger.info("Focus moved while dictating; holding %d characters", len(text))
+        if not self._held:
+            self._notify(
+                "Dictation is waiting",
+                f"You switched windows. Go back to {target.label} and it will be pasted "
+                "there, or use \"Copy waiting dictation\" in the tray menu.",
+            )
+        self._held.append((target, text))
+        self._held_since = _monotonic()
+        if self.tray is not None:
+            self.tray.set_held(True)
+        if self._held_timer is None:
+            self._held_timer = self._call_later(_HELD_POLL_S, self._check_held)
+
+    def _check_held(self, settled: Optional[win_focus.Window] = None) -> None:
+        """Paste held dictation once its window has focus again.
+
+        ``settled`` is the window seen by the previous check: pasting waits for
+        two in a row, and for Alt+Tab and the like to be released.
+        """
+        self._held_timer = None
+        if not self._held or _monotonic() - self._held_since > _HELD_PASTE_S:
+            return  # still in the tray menu
+        window = win_focus.foreground()
+        ready = (window is not None and window == settled
+                 and self._correction_dialog is None and not win_focus.modifiers_down())
+        if ready:
+            self._paste_held(window)
+        if self._held:
+            self._held_timer = self._call_later(
+                _HELD_POLL_S, lambda: self._check_held(window))
+
+    def _paste_held(self, window: win_focus.Window) -> None:
+        """Paste what is waiting for ``window``, oldest first."""
+        ours = [text for target, text in self._held if target.hwnd == window.hwnd]
+        if not ours:
+            return
+        self._held = [item for item in self._held if item[0].hwnd != window.hwnd]
+        if self.tray is not None:
+            self.tray.set_held(bool(self._held))
+        self._insert(window, _join_phrases(ours))
+
+    def take_held(self) -> str:
+        """All waiting dictation, which then stops waiting (tray menu)."""
+        text = _join_phrases([text for _, text in self._held])
+        self._held = []
+        if self.tray is not None:
+            self.tray.set_held(False)
+        return text
 
     def _route_to_correction(self, text: str) -> None:
         dlg = self._correction_dialog
@@ -1235,8 +1378,9 @@ class WisprDragonClient:
         if corrected == original:
             return
         # Replace the injected text in the focused field: backspace the old
-        # (incl. trailing space) and retype the correction + space.
-        replacement = corrected if corrected[-1:].isspace() else corrected + " "
+        # (incl. the spacing around it) and retype the correction the same way.
+        lead, trail = self._last_injection_space
+        replacement = lead + corrected + ("" if corrected[-1:].isspace() else trail)
         if self.injector.replace_last(self._last_injection_len, replacement):
             self._last_injection_text = corrected
             self._last_injection_len = len(replacement)
@@ -1268,16 +1412,28 @@ class WisprDragonClient:
 
         Args:
             status: New status (connected, ready, busy, unauthorized,
-                connect_failed, disconnected, reconnecting (n))
+                connect_failed, untrusted, disconnected, reconnecting (n))
         """
         logger.info("Status: %s", status)
         self._link_ready = status == "ready"
         if status == "ready":
             self._server_busy = False
             self._offline_notified = False
+            self._untrusted_notified = False
+        elif status == "untrusted":
+            self._server_busy = False
+            if not self._untrusted_notified:
+                self._untrusted_notified = True
+                self._notify(
+                    "Server not trusted",
+                    "The server's certificate has changed, so Wispr Dragon won't connect or "
+                    "send your API key. If you set the server up again, enter its new "
+                    "fingerprint in Settings.",
+                )
         elif status in ("connect_failed", "unauthorized"):
             # A different problem now; "server busy" no longer describes it.
             self._server_busy = False
+            self._untrusted_notified = False
         elif status == "busy":
             # 4000's close reason: a multi-client server at its connection
             # limit ("server_full") vs an older single-connection server.
@@ -1305,6 +1461,8 @@ class WisprDragonClient:
             self.tray.set_status("")
         elif status == "unauthorized":
             self.tray.set_status("authentication failed")
+        elif self._untrusted_notified:
+            self.tray.set_status("server not trusted - check its fingerprint")
         elif self._server_busy:
             self.tray.set_status(
                 "server full - connection limit reached, retrying" if self._server_full
@@ -1312,6 +1470,10 @@ class WisprDragonClient:
             )
         elif status.startswith("reconnecting") or status in ("disconnected", "connect_failed"):
             self.tray.set_status("not connected - retrying")
+
+
+def _join_phrases(phrases: list[str]) -> str:
+    return "".join(p if p[-1:].isspace() else p + " " for p in phrases).rstrip(" ")
 
 
 def _echo_transcript(text: str) -> None:

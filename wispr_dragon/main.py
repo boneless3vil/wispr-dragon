@@ -178,32 +178,42 @@ def _detect_lan_ip() -> str:
     return "<this-host-ip>"
 
 
-def format_client_setup(api_key: str, host_ip: str, port: int, generated: bool) -> str:
+def format_client_setup(
+    api_key: str, host_ip: str, port: int, generated: bool, fingerprint: str = ""
+) -> str:
     """Render a copy-paste-friendly client-setup block for ``--print-key``.
 
     Pure/no-IO so it can be unit-tested. Keeps a legacy ``API Key:`` /
     ``Generated API Key:`` line (some scripts grep for it) and adds a ready-to-
     paste ``config.json`` snippet plus the server URL the client should use.
     """
-    url = f"ws://{host_ip}:{port}"
+    url = f"{'wss' if fingerprint else 'ws'}://{host_ip}:{port}"
+    fingerprint_line = f"Server fingerprint: {fingerprint}\n" if fingerprint else ""
+    fingerprint_json = f',\n  "tls_fingerprint": "{fingerprint}"' if fingerprint else ""
+    note = "" if fingerprint else (
+        "\n\nNot encrypted yet: run --server --enable-tls to encrypt the connection."
+    )
     saved_note = " (generated, saved to server config.yaml)" if generated else ""
     return (
         "=== Wispr Dragon — Client Setup ===\n"
         f"API Key: {api_key}{saved_note}\n"
         f'Server URL: {url}   ("localhost" only works if the client runs on this machine)\n'
+        f"{fingerprint_line}"
         "\n"
         "Paste into the Windows client's config.json\n"
         "(%LOCALAPPDATA%\\WisprDragon\\config.json), or use the client's Settings dialog:\n"
         "\n"
         "{\n"
         f'  "server_url": "{url}",\n'
-        f'  "api_key": "{api_key}"\n'
+        f'  "api_key": "{api_key}"{fingerprint_json}\n'
         "}"
+        f"{note}"
     )
 
 
 def _handle_server_mode(
-    config: Config, print_key: bool = False, config_path: Path | None = None
+    config: Config, print_key: bool = False, config_path: Path | None = None,
+    enable_tls: bool = False,
 ) -> int:
     """Launch WebSocket server for speech-to-text service.
 
@@ -214,18 +224,27 @@ def _handle_server_mode(
         from wispr_dragon.server.pipeline_runner import PipelineRunner
         from wispr_dragon.server.websocket_server import WebSocketServer
 
-        if print_key:
+        if print_key or enable_tls:
+            from wispr_dragon.server.tls import cert_fingerprint, generate_cert
+
             generated = not config.server.api_key
             if generated:
                 import secrets
                 config.server.api_key = secrets.token_hex(16)
                 config.save(config_path)
+            if enable_tls and not config.server.tls_cert:
+                cert, key = generate_cert(config.user_dir / "tls", [_detect_lan_ip()])
+                config.server.tls_cert, config.server.tls_key = str(cert), str(key)
+                config.save(config_path)
+                print("Encryption is set up. Restart the server to turn it on, then "
+                      "update every client:\n")
             print(
                 format_client_setup(
                     config.server.api_key,
                     _detect_lan_ip(),
                     config.server.port,
                     generated,
+                    cert_fingerprint(config.server.tls_cert) if config.server.tls_cert else "",
                 )
             )
             return 0
@@ -504,6 +523,10 @@ def main():
     parser.add_argument("--server", action="store_true", help="Run as WebSocket server for remote clients")
     parser.add_argument("--print-key", action="store_true", help="Print API key and exit")
 
+    parser.add_argument("--enable-tls", action="store_true",
+                        help="Encrypt client connections: create a certificate, print the "
+                             "client settings and exit")
+
     # UI mode
     parser.add_argument("--ui", action="store_true", help="Launch floating dictation box UI")
 
@@ -522,6 +545,8 @@ def main():
     args = parser.parse_args()
     if args.print_key and not args.server:
         parser.error("--print-key requires --server")
+    if args.enable_tls and not args.server:
+        parser.error("--enable-tls requires --server")
 
     # Load config first
     config_path = Path(args.config) if args.config else None
@@ -548,7 +573,8 @@ def main():
 
     # Handle server mode
     if args.server:
-        return _handle_server_mode(config, print_key=args.print_key, config_path=config_path)
+        return _handle_server_mode(config, print_key=args.print_key, config_path=config_path,
+                                   enable_tls=args.enable_tls)
 
     # Handle UI mode (launches floating dictation box)
     if args.ui:

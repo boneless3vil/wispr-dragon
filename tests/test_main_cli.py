@@ -6,6 +6,7 @@ raise, and Config's default path is redirected so the real
 ~/.wispr_dragon/config.yaml is never touched.
 """
 
+from pathlib import Path
 import json
 import sys
 from unittest.mock import MagicMock
@@ -253,3 +254,17 @@ def test_headless_dictation_only_blocks_command_mode(user_dir):
     injector, mm, orch = _headless(user_dir, dictation_only=True)
     _say(orch, mm, injector, "switch to command mode")
     assert mm.mode == Mode.DICTATION
+
+
+def test_enable_tls_prints_a_wss_address_and_keeps_its_certificate(
+        monkeypatch, tmp_path, user_dir, capsys):
+    pytest.importorskip("cryptography")
+    cfg = _write_config(tmp_path, user_dir)
+    assert _run_main(monkeypatch, "--server", "--enable-tls", "--config", str(cfg)) == 0
+    first = capsys.readouterr().out
+    saved = yaml.safe_load(cfg.read_text())["server"]
+    assert Path(saved["tls_cert"]).exists() and Path(saved["tls_key"]).exists()
+    line = next(x for x in first.splitlines() if x.startswith("Server fingerprint: SHA256:"))
+    assert '"server_url": "wss://' in first and line.split()[-1] in first
+    assert _run_main(monkeypatch, "--server", "--print-key", "--config", str(cfg)) == 0
+    assert line in capsys.readouterr().out

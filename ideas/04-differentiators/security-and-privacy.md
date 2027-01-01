@@ -4,17 +4,17 @@ Written 2027-01-01. Ordered by how much risk each removes for the work involved.
 
 ## Today
 
-- Client and server can use TLS, but it is optional and has to be set up by hand. Over plain `ws://`, anyone able to watch the network can read the dictation and the API key.
-- Every device shares one API key, stored as plain text in the client's settings file.
+- `--enable-tls` encrypts connections; clients trust the server by its fingerprint (1.2.0). Plain `ws://` still works, with a warning.
+- Every device shares one API key. The Windows client stores it encrypted (1.2.0).
 - Dictated text isn't logged at the normal log level, and is kept out of Windows clipboard history and cloud sync.
 
 ## Do first
 
-1. **Encrypt every connection.** Already designed: see TLS in [protocol-and-client-commands](../protocol-and-client-commands.md).
-2. **Paste only where you started speaking.** Text currently goes to whatever has focus when it arrives. If focus moved, hold the text and ask.
-3. **Terminal protection.** Never paste a line break into a terminal without confirmation, since it can run a command.
-4. **Password fields.** Refuse to dictate into them.
-5. **Protect the saved API key** with Windows Credential Manager (or the macOS / Linux equivalent), and remove old copies from settings backups.
+1. **Encrypt every connection.** Done in 1.2.0.
+2. **Paste only where you started speaking.** Done in 1.2.0, per window. Browser tabs in one window are not told apart.
+3. **Terminal protection.** Done in 1.2.0: line breaks become spaces.
+4. **Password fields.** Under discussion: dictating into them must stay possible. One option is to keep what is said out of learning and logs.
+5. **Protect the saved API key.** Done on Windows in 1.2.0 (DPAPI). Left: macOS / Linux, and old copies in settings backups.
 
 ## Next
 

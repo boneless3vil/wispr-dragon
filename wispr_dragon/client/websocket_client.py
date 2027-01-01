@@ -3,9 +3,12 @@
 import asyncio
 import json
 import logging
+import ssl
 from dataclasses import dataclass
 from typing import Optional, Callable
 import websockets
+
+from wispr_dragon.client import tls_pin
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +63,7 @@ class WebSocketClient:
         on_transcript: Optional[Callable[[str], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         on_status: Optional[Callable[[str], None]] = None,
+        tls_fingerprint: str = "",
     ):
         """Initialize WebSocket client.
 
@@ -69,9 +73,12 @@ class WebSocketClient:
             on_transcript: Callback when text is transcribed
             on_error: Callback when error occurs
             on_status: Callback when connection status changes
+            tls_fingerprint: The certificate a ``wss://`` server must present
+                (see tls_pin); blank uses the normal certificate authorities
         """
         self.server_url = server_url
         self.api_key = api_key
+        self.tls_fingerprint = tls_fingerprint
         self.on_transcript = on_transcript
         self.on_error = on_error
         self.on_status = on_status
@@ -108,6 +115,8 @@ class WebSocketClient:
         # what the client uses to decide whether utterance framing is available.
         self.server_features: list = []
         self.server_version: Optional[str] = None
+        # Utterance id of the transcript being delivered to on_transcript.
+        self.transcript_id: Optional[str] = None
 
     def supports(self, feature: str) -> bool:
         """True if the connected server advertised ``feature``."""
@@ -149,11 +158,19 @@ class WebSocketClient:
         pin_websockets_logging()  # before the handshake headers are written
         try:
             logger.info("Connecting to %s", self.server_url)
+            # Checks the certificate first: a wrong one raises here, before
+            # the API key has been sent.
+            context = await tls_pin.ssl_for(self.server_url, self.tls_fingerprint)
             return await websockets.connect(
                 self.server_url,
                 extra_headers={"Authorization": f"Bearer {self.api_key}"},
                 close_timeout=_CLOSE_TIMEOUT_S,
+                ssl=context,
             )
+        except tls_pin.ServerNotTrusted as e:
+            logger.error("Refusing to connect to %s: %s", self.server_url, e)
+            self._emit(self.on_status, "untrusted")
+            return None
         except Exception as e:
             # Logged once here (WARNING: it repeats on every retry while the
             # server is down); the app's on_error doesn't log it again.
@@ -291,6 +308,7 @@ class WebSocketClient:
                             if text and self.on_transcript:
                                 # Dictated text is private — DEBUG only.
                                 logger.debug("Received: %s", text)
+                                self.transcript_id = data.get("id")
                                 self._emit(self.on_transcript, text)
                         elif msg_type == "pong":
                             pass  # keepalive response
@@ -600,7 +618,8 @@ def _probe_closed(code: Optional[int], reason: Optional[str] = None) -> ProbeRes
 
 
 async def probe_server_async(
-    server_url: str, api_key: str, timeout: float = PROBE_TIMEOUT_S
+    server_url: str, api_key: str, timeout: float = PROBE_TIMEOUT_S,
+    tls_fingerprint: str = "",
 ) -> ProbeResult:
     """One authenticated handshake: is the server there, and is the key good?
 
@@ -610,15 +629,25 @@ async def probe_server_async(
     url = (server_url or "").strip()
     pin_websockets_logging()  # the probe sends the API key too
     try:
+        context = await tls_pin.ssl_for(url, tls_fingerprint)
         ws = await asyncio.wait_for(
             websockets.connect(
                 url,
+                ssl=context,
                 extra_headers={"Authorization": f"Bearer {(api_key or '').strip()}"},
                 open_timeout=timeout,
                 close_timeout=1,
             ),
             timeout + 1,
         )
+    except tls_pin.ServerNotTrusted as e:
+        return ProbeResult(False, f"Not connected: {e}")
+    except ssl.SSLCertVerificationError:
+        return ProbeResult(False, "The server's certificate isn't from a public authority. "
+                                  "Enter the fingerprint shown by --print-key on the server.")
+    except ssl.SSLError:
+        return ProbeResult(False, f"{url} did not answer with encryption. If the server "
+                                  "has none yet, use ws:// or run --enable-tls on it.")
     except websockets.exceptions.InvalidURI:
         return ProbeResult(False, f"{url!r} is not a valid WebSocket URL.")
     except websockets.exceptions.InvalidStatusCode as e:
@@ -662,13 +691,15 @@ async def probe_server_async(
             pass
 
 
-def probe_server(server_url: str, api_key: str, timeout: float = PROBE_TIMEOUT_S) -> ProbeResult:
+def probe_server(
+    server_url: str, api_key: str, timeout: float = PROBE_TIMEOUT_S, tls_fingerprint: str = ""
+) -> ProbeResult:
     """Blocking :func:`probe_server_async` on a private event loop.
 
     For worker threads (the Settings window); never call it on the client's
     own event-loop thread.
     """
     try:
-        return asyncio.run(probe_server_async(server_url, api_key, timeout))
+        return asyncio.run(probe_server_async(server_url, api_key, timeout, tls_fingerprint))
     except Exception as e:  # pragma: no cover - defensive
         return ProbeResult(False, f"Connection test failed: {e}")

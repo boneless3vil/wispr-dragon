@@ -70,6 +70,12 @@ class TrayApp:
         self.toggle_action.toggled.connect(self._on_toggle_mode)
         self.menu.addAction(self.toggle_action)
 
+        # Dictation held back because its window lost focus (see client app).
+        self.copy_held_action = QAction("Copy waiting dictation", self.menu)
+        self.copy_held_action.setVisible(False)
+        self.copy_held_action.triggered.connect(self._on_copy_held)
+        self.menu.addAction(self.copy_held_action)
+
         # Settings — same parented+referenced pattern as Quit (see below).
         self.settings_action = QAction("Settings…", self.menu)
         self.settings_action.triggered.connect(self._on_settings)
@@ -120,6 +126,18 @@ class TrayApp:
             self.toggle_action.setChecked(mode == HotkeyMode.TOGGLE)
         finally:
             self.toggle_action.blockSignals(False)
+
+    def set_held(self, waiting: bool) -> None:
+        """Offer "Copy waiting dictation" while there is some."""
+        action = getattr(self, "copy_held_action", None)
+        if action is not None:
+            action.setVisible(waiting)
+
+    def _on_copy_held(self) -> None:
+        text = self.client.take_held()
+        app = QApplication.instance()
+        if text and app is not None:
+            app.clipboard().setText(text)
 
     def set_status(self, status: str) -> None:
         """Show a connection/problem note in the tooltip ("" clears it)."""

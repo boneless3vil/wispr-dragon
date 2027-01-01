@@ -256,6 +256,11 @@ class WebSocketServer:
         ssl_context = self._ssl_context()
         scheme = "wss" if ssl_context else "ws"
         logger.info("Starting WebSocket server on %s://%s:%d", scheme, self.host, self.port)
+        if ssl_context is None and self.host not in ("127.0.0.1", "::1", "localhost"):
+            logger.warning(
+                "Connections are not encrypted: dictation and the API key can be read on "
+                "the network. Run with --server --enable-tls to encrypt them."
+            )
         if not self.config.server.api_key:
             logger.warning(
                 "No api_key configured — server accepts unauthenticated connections. "
