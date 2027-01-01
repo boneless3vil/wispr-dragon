@@ -61,6 +61,7 @@ Identity-defining features. Several are stubs or absent.
 - [dictation-box](03-dragon-parity/dictation-box.md) — **DEEP**. Referenced in CLAUDE.md as `ui/dictation_box.py` but file is missing. Floating buffer for apps that don't accept direct injection.
 - [spoken-alternates-correct-that](03-dragon-parity/spoken-alternates-correct-that.md) — **DEEP**. n-best from the engine + "Correct that" + numbered selection. The single most-loved Dragon feature.
 - [select-that](03-dragon-parity/select-that.md) — "Select that" / "select <phrase>", then correct just that word or phrase.
+- [auto-dictation-box](03-dragon-parity/auto-dictation-box.md) — Open the dictation box by itself in unsupported apps, with a remembered on/off checkbox per app or website.
 - [mic-state-model](03-dragon-parity/mic-state-model.md) — Off / standby / hot state machine with one source of truth, surfaced in tray, UI, and hotkeys.
 - [command-vocabulary-browser](03-dragon-parity/command-vocabulary-browser.md) — UI for `commands.yaml` + user dictionary. Currently you edit YAML by hand.
 - [modes-spelling-numbers](03-dragon-parity/modes-spelling-numbers.md) — Add spelling mode and numbers mode alongside the existing command/dictation split.
@@ -79,6 +80,7 @@ Once parity exists, these are the "why Wispr Dragon over Dragon" plays.
 - [multilingual-auto-detect](04-differentiators/multilingual-auto-detect.md) — Whisper supports it; just expose it.
 - [nato-spelling-mode](04-differentiators/nato-spelling-mode.md) — "Alpha, bravo, charlie" → "abc". Cheap, beloved.
 - [private-mode-no-cloud](04-differentiators/private-mode-no-cloud.md) — Hard switch that disables all network engines. Sells to compliance-bound users.
+- [security-and-privacy](04-differentiators/security-and-privacy.md) — Encryption, paste safety, key protection, private dictation and project checks, in priority order.
 
 ## 05 — Bugs & hygiene
 
