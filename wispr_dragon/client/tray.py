@@ -1,7 +1,8 @@
-"""System tray icon for the Windows client.
+"""System tray icon for the client.
 
-Tiny PyQt6 wrapper that exposes the hotkey mode as a checkable menu item and
-a Quit action. Driven by the client — call :meth:`update_recording_state`
+Tiny PyQt6 wrapper that exposes the hotkey mode as a checkable menu item,
+Settings… (the full Settings window) and a Quit action. Driven by the
+client — call :meth:`update_recording_state`
 whenever the hotkey active state flips so the icon and label stay in sync.
 
 This module is imported only when the tray UI is enabled (no ``--no-tray``),
@@ -39,6 +40,11 @@ class TrayApp:
         self.toggle_action: QAction | None = None
         self.settings_action: QAction | None = None
         self.quit_action: QAction | None = None
+        # Remembered so a theme change can re-tint the icon for the *current*
+        # recording state, not just reset it to idle.
+        self._active = False
+        # Connection/problem note appended to the tooltip ("" when healthy).
+        self._status = ""
 
     def start(self) -> None:
         """Build the tray icon + menu. Requires a QApplication to exist."""
@@ -60,7 +66,7 @@ class TrayApp:
 
         self.toggle_action = QAction("Toggle mode  (press to start / stop)")
         self.toggle_action.setCheckable(True)
-        self.toggle_action.setChecked(self.client.hotkey.mode == HotkeyMode.TOGGLE)
+        self.toggle_action.setChecked(self._current_mode() == HotkeyMode.TOGGLE)
         self.toggle_action.toggled.connect(self._on_toggle_mode)
         self.menu.addAction(self.toggle_action)
 
@@ -82,17 +88,58 @@ class TrayApp:
 
         self.tray.setContextMenu(self.menu)
         self.tray.show()
+
+        # Re-tint the icon when the OS switches light/dark, so a black mic never
+        # sits invisibly on a dark taskbar (or white on light). Without this the
+        # icon is computed once and goes stale on a theme change. Qt 6.5+ only.
+        hints = app.styleHints()
+        if hasattr(hints, "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(self._on_color_scheme_changed)
+
         logger.info("System tray icon ready")
+
+    def _on_color_scheme_changed(self, *_args) -> None:
+        """OS light/dark toggled — repaint the icon for the current state."""
+        self._refresh_icon(self._active)
 
     def update_recording_state(self, active: bool) -> None:
         """Reflect a hotkey state change in the tray label, tooltip, and icon."""
+        self._active = active
         if self.state_action is not None:
             self.state_action.setText("Recording: ON  ●" if active else "Recording: OFF")
-        if self.tray is not None:
-            self.tray.setToolTip(
-                "Wispr Dragon — recording" if active else "Wispr Dragon — idle"
-            )
+        self._refresh_tooltip()
         self._refresh_icon(active)
+
+    def sync_mode(self, mode: HotkeyMode) -> None:
+        """Reflect a mode changed elsewhere (Settings) in the Toggle item,
+        without re-triggering set_mode()."""
+        if self.toggle_action is None:
+            return
+        self.toggle_action.blockSignals(True)
+        try:
+            self.toggle_action.setChecked(mode == HotkeyMode.TOGGLE)
+        finally:
+            self.toggle_action.blockSignals(False)
+
+    def set_status(self, status: str) -> None:
+        """Show a connection/problem note in the tooltip ("" clears it)."""
+        self._status = status or ""
+        self._refresh_tooltip()
+
+    def notify(self, title: str, message: str, warning: bool = True) -> None:
+        """Pop a tray balloon/toast — the only visible channel in the
+        console-less build, so failures that would otherwise be silent
+        (bad hotkey, auth rejected, mic missing) are surfaced here."""
+        if self.tray is None:
+            return
+        icon = (
+            QSystemTrayIcon.MessageIcon.Warning if warning
+            else QSystemTrayIcon.MessageIcon.Information
+        )
+        try:
+            self.tray.showMessage(title, message, icon, 10000)
+        except Exception as e:  # pragma: no cover - platform tray quirks
+            logger.warning("Could not show tray message: %s", e)
 
     def stop(self) -> None:
         """Hide and release the tray icon."""
@@ -102,17 +149,48 @@ class TrayApp:
 
     # --- internals --------------------------------------------------------
 
+    def _current_mode(self) -> HotkeyMode:
+        """The hotkey mode to show. The hotkey may be None when its listener
+        failed to start (e.g. an unknown key name) — fall back to the
+        configured mode instead of crashing the whole tray."""
+        hotkey = getattr(self.client, "hotkey", None)
+        if hotkey is not None:
+            return hotkey.mode
+        try:
+            return HotkeyMode(self.client.config.get("mode", "ptt"))
+        except Exception:
+            return HotkeyMode.PTT
+
+    def _refresh_tooltip(self) -> None:
+        if self.tray is None:
+            return
+        tip = "Wispr Dragon — recording" if self._active else "Wispr Dragon — idle"
+        if self._status:
+            tip += f" ({self._status})"
+        self.tray.setToolTip(tip)
+
     def _refresh_icon(self, active: bool) -> None:
-        # Built-in Qt pixmaps as placeholders until a real Wispr Dragon icon
-        # is added — Play = recording, Pause = idle.
+        """Show the mic artwork for the current state (red = recording).
+
+        Falls back to Qt's built-in play/pause pixmaps if the bundled icons
+        can't be loaded, so the tray never ends up icon-less.
+        """
         app = QApplication.instance()
         if app is None or self.tray is None:
             return
-        which = (
-            QStyle.StandardPixmap.SP_MediaPlay if active
-            else QStyle.StandardPixmap.SP_MediaPause
-        )
-        self.tray.setIcon(app.style().standardIcon(which))
+
+        # Package-root module: importing wispr_dragon.ui here would pull the
+        # desktop UI stack (and rapidfuzz) into the lean client venv.
+        from wispr_dragon.icons import mic_off_icon, mic_on_icon
+
+        icon = mic_on_icon() if active else mic_off_icon()
+        if icon is None:
+            which = (
+                QStyle.StandardPixmap.SP_MediaPlay if active
+                else QStyle.StandardPixmap.SP_MediaPause
+            )
+            icon = app.style().standardIcon(which)
+        self.tray.setIcon(icon)
 
     def _on_toggle_mode(self, checked: bool) -> None:
         mode = HotkeyMode.TOGGLE if checked else HotkeyMode.PTT

@@ -6,7 +6,7 @@ import tempfile
 import pytest
 
 from wispr_dragon.config import (
-    AudioConfig, EngineConfig, CorrectionConfig, UIConfig, SecurityConfig, Config
+    AudioConfig, EngineConfig, CorrectionConfig, UIConfig, SecurityConfig, ServerConfig, Config
 )
 
 
@@ -68,6 +68,17 @@ class TestAudioConfig:
         """Test that negative min_speech_duration_ms raises ValueError."""
         with pytest.raises(ValueError):
             AudioConfig(min_speech_duration_ms=-100)
+
+    def test_audio_config_max_utterance_seconds_under_whisper_window(self):
+        """Default must stay under Whisper's 30s window (see AudioConfig)."""
+        assert 0 < AudioConfig().max_utterance_seconds < 30
+
+    def test_audio_config_max_utterance_seconds_must_be_positive(self):
+        """Zero or negative would make the safety valve fire immediately."""
+        with pytest.raises(ValueError):
+            AudioConfig(max_utterance_seconds=0)
+        with pytest.raises(ValueError):
+            AudioConfig(max_utterance_seconds=-5)
 
     def test_audio_config_network_port_zero(self):
         """Test that network_port=0 raises ValueError."""
@@ -249,6 +260,39 @@ class TestUIConfig:
         assert config.correction_shortcut == "ctrl+shift+c"
 
 
+class TestServerConfig:
+    """Tests for ServerConfig validation."""
+
+    def test_max_connections_default_serves_several_devices(self):
+        assert ServerConfig().max_connections == 8
+
+    def test_max_connections_bounds_are_valid(self):
+        assert ServerConfig(max_connections=1).max_connections == 1
+        assert ServerConfig(max_connections=64).max_connections == 64
+
+    def test_max_connections_zero_rejected(self):
+        with pytest.raises(ValueError):
+            ServerConfig(max_connections=0)
+
+    def test_max_connections_above_cap_rejected(self):
+        with pytest.raises(ValueError):
+            ServerConfig(max_connections=65)
+
+    def test_saved_max_connections_survives_reload(self, tmp_path):
+        """An install that pinned a value keeps it (save() writes every field)."""
+        path = tmp_path / "c.yaml"
+        config = Config()
+        config.server.max_connections = 2
+        config.save(path)
+        assert Config.load(path).server.max_connections == 2
+
+    def test_out_of_range_max_connections_in_file_rejected(self, tmp_path):
+        path = tmp_path / "c.yaml"
+        path.write_text("server:\n  max_connections: 0\n")
+        with pytest.raises(ValueError):
+            Config.load(path)
+
+
 class TestConfigIntegration:
     """Integration tests for full Config object."""
 
@@ -352,3 +396,47 @@ class TestConfigValidationEdgeCases:
             config = EngineConfig(device=device, compute_type=compute_type)
             assert config.device == device
             assert config.compute_type == compute_type
+
+
+# --- load/save robustness -------------------------------------------------------
+
+def test_unknown_and_empty_sections_load_with_defaults(tmp_path, caplog):
+    from wispr_dragon.config import Config
+
+    path = tmp_path / "c.yaml"
+    path.write_text("audio:\nengine:\n  beam_size: 4\n  retired_setting: 1\n")
+    config = Config.load(path)
+    assert config.engine.beam_size == 4
+    assert config.audio.sample_rate == 16000
+    assert "retired_setting" in caplog.text
+
+
+def test_save_defaults_to_the_file_it_was_loaded_from(tmp_path):
+    from wispr_dragon.config import Config
+
+    path = tmp_path / "custom.yaml"
+    Config().save(path)
+    config = Config.load(path)
+    config.server.api_key = "k"
+    config.save()
+    assert Config.load(path).server.api_key == "k"
+
+
+def test_save_load_round_trip_is_lossless(tmp_path):
+    from wispr_dragon.config import Config
+
+    path = tmp_path / "c.yaml"
+    original = Config()
+    original.engine.model_size = "base.en"
+    original.save(path)
+    assert Config.load(path) == original
+
+
+def test_first_run_save_goes_to_the_created_file(tmp_path):
+    from wispr_dragon.config import Config
+
+    path = tmp_path / "first.yaml"
+    config = Config.load(path)  # creates it
+    config.server.api_key = "k"
+    config.save()
+    assert Config.load(path).server.api_key == "k"

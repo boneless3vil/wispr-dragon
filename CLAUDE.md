@@ -14,6 +14,12 @@ Speech recognition app: Linux-based WebSocket server + cross-platform desktop cl
   - **Modes**: dictation, command, spelling, numbers. We have `modes/` — extend it as we add Dragon-equivalent modes.
   - **Hotkeys**: push-to-talk + toggle (already in `client/hotkey.py`). Dragon's "+ on numpad" is the muscle-memory standard for many users — consider it as a default.
 - **What we explicitly are NOT copying**: Dragon's proprietary file formats, profile system internals, or DLLs. We design our own equivalents.
+- **Product lineup — one codebase, three builds** (decided 2026-10-19; never separate product branches):
+  1. **Windows standalone** — client + recognizer on the same Windows PC, running on its own GPU; no Linux server needed.
+  2. **Linux standalone** — client + recognizer on one Linux machine.
+  3. **Client + server** — thin clients (Windows / macOS / Linux) talking to the Linux recognition server.
+
+  All three get the full feature set (modes, commands, macros, spelling/numbers, correction, dictation box). "Standalone" = the client running a local recognizer, so the builds differ only in packaging. Roadmap: `ideas/protocol-and-client-commands.md`.
 
 ## Architecture
 
@@ -24,10 +30,10 @@ wispr_dragon/
   engine/      Pluggable STT: faster-whisper, openai-api, openai-whisper
   audio/       Mic capture + Silero VAD
   ui/          PyQt6 dictation box, settings, macro editor, correction, tray
-  output/      Text injection (currently Windows-only)
+  output/      Text injection for the Linux/WSLg desktop app (xdotool / xclip / wl-clipboard)
   modes/       Command vs dictation mode
   correction/  Post-processing: hotwords, dictionary
-  macros/      Voice-triggered scripts (with security sandbox)
+  macros/      Voice-triggered macros (hash-pinned, time-limited scripts — not a sandbox)
 tests/         pytest, includes server/client E2E
 scripts/       Benchmarks, audio test utilities
 ```
@@ -38,14 +44,15 @@ scripts/       Benchmarks, audio test utilities
 - **WebSocket protocol** (`websockets >=12,<13`) for server↔client audio + transcript stream. Auth required; reconnect storms on auth failure were fixed once — don't reintroduce.
 - **Audio**: `sounddevice` (PortAudio) for capture, Silero VAD for endpointing. WSL2 needs PulseAudio or network audio fallback.
 - **STT engines** implement `engine/base.py` interface. `gpu_advisor.py` recommends model size based on hardware.
-- **Cross-platform client** is the active expansion area. Today `output/text_injector.py` + `client/windows_injector.py` are Windows-only. Linux/macOS injectors are TBD (`ydotool` on Linux, CGEvent on macOS).
-- **Tests**: `pytest tests/ -v`. E2E tests in `test_server_client_e2e.py` spin up real server+client.
+- **Cross-platform client** is the active expansion area. Today the client injects only on Windows (`client/windows_injector.py`, clipboard paste by default); `output/text_injector.py` serves the Linux desktop app only. Linux/macOS client injectors are TBD (`ydotool` on Linux, CGEvent on macOS).
+- **Tests**: `pytest tests/ -v`. E2E tests in `test_server_client_e2e.py` spin up real server+client. `tests/conftest.py` points HOME at a temp dir, so tests never touch real user data.
+- **Version**: single source is `wispr_dragon/__init__.py` (`__version__`); pyproject reads it dynamically.
 
 ## Dev environment
 
-- Server dev runs in **WSL2 Ubuntu** (`/home/user/wispr-dragon`), conda env `wispr-dragon` or venv.
+- Server dev runs in **WSL2 Ubuntu** (`~/wispr_dragon`) from the repo venv: `source venv/bin/activate` (Python 3.13; interpreter `~/wispr_dragon/venv/bin/python`). It holds the working GPU/audio stack — CUDA-12 torch (`cu126` index) and sounddevice linked to the custom PulseAudio-enabled PortAudio in `/usr/local/lib`. Don't use conda for this project (its PortAudio is ALSA-only and shadows that build). CI also tests 3.11.
 - Run server: `python -m wispr_dragon --server`. Run UI: `wispr_dragon --ui`. Both honor `~/.wispr_dragon/config.yaml`.
-- Lint/typecheck: project doesn't enforce one yet — when adding, prefer `ruff` + `mypy --strict` on new modules only.
+- Lint: CI enforces `ruff check .` (rules in `pyproject.toml`). Typecheck: none enforced yet — prefer `mypy --strict` on new modules only.
 
 ## Conventions
 
@@ -60,10 +67,10 @@ The repo accumulated phase-tracking and session-notes files during early develop
 
 ## Branch & PR flow
 
-- Active branch: `feature/rename-wispr_dragon`. Main is `main`.
+- Development happens on the `test` branch; `main` only receives `--no-ff` merges of `test` once tests pass and the user confirms. CI runs on pushes to `main`/`test` and on PRs to `main`.
 - PR titles: `<scope>: <imperative>` — e.g. `client: add Linux text injector via ydotool`.
 - Before opening a PR: `pytest tests/ -v` must pass; for cross-platform changes, the **cross-platform-check** invariant in `.claude/commands/ship.md` applies.
-- Branching: feature branches off `main`. The **git-ops** agent handles branch creation, PR opening, and release tagging via `gh`.
+- Branching: work on `test` (short-lived feature branches off `test` are fine for big changes). The **git-ops** agent handles branch creation, PR opening, and release tagging via `gh`.
 
 ## Where to delegate
 
